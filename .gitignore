@@ -1,0 +1,32 @@
+# Dependencies & build output
+node_modules/
+dist/
+coverage/
+*.tgz
+
+# Environment & sensitive files
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.log
+
+# Local snapshot stores & harness user configs
+.timer-travel/
+.opencode/
+.claude/
+.codex/
+.cursor/
+.gemini/
+opencode.json
+opencode.jsonc
+cli.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

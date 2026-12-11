@@ -1,0 +1,15 @@
+{
+  "name": "timer-travel",
+  "version": "0.2.0",
+  "description": "Automatic pre-action workspace snapshots and instant interactive rewind without polluting Git history.",
+  "license": "MIT",
+  "keywords": [
+    "snapshots",
+    "rewind",
+    "undo",
+    "time-travel",
+    "claude-code",
+    "opencode",
+    "codex"
+  ]
+}

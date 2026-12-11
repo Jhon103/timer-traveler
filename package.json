@@ -1,0 +1,96 @@
+{
+  "name": "timer-travel",
+  "version": "0.2.0",
+  "description": "Automatic pre-action workspace snapshots and instant interactive rewind without polluting Git history. Works across OpenCode v2, Claude Code, Codex CLI, Gemini CLI, Cursor, and any MCP client.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/adapters/opencode/server.js",
+  "types": "./dist/adapters/opencode/server.d.ts",
+  "bin": {
+    "timer-travel": "./dist/cli/index.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/adapters/opencode/server.d.ts",
+      "import": "./dist/adapters/opencode/server.js"
+    },
+    "./server": {
+      "types": "./dist/adapters/opencode/server.d.ts",
+      "import": "./dist/adapters/opencode/server.js"
+    },
+    "./tui": {
+      "types": "./dist/adapters/opencode/tui.d.ts",
+      "import": "./dist/adapters/opencode/tui.js"
+    },
+    "./rpc": {
+      "types": "./dist/adapters/opencode/rpc.d.ts",
+      "import": "./dist/adapters/opencode/rpc.js"
+    },
+    "./core": {
+      "types": "./dist/core/index.d.ts",
+      "import": "./dist/core/index.js"
+    },
+    "./mcp": {
+      "types": "./dist/adapters/mcp/server.d.ts",
+      "import": "./dist/adapters/mcp/server.js"
+    },
+    "./hooks": {
+      "types": "./dist/adapters/hooks/runner.d.ts",
+      "import": "./dist/adapters/hooks/runner.js"
+    },
+    "./installer": {
+      "types": "./dist/adapters/installer/index.d.ts",
+      "import": "./dist/adapters/installer/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    ".claude-plugin",
+    "hooks",
+    "skills",
+    ".mcp.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "claude-code",
+    "claude-code-plugin",
+    "codex",
+    "gemini-cli",
+    "cursor",
+    "mcp",
+    "snapshots",
+    "rewind",
+    "time-travel",
+    "undo",
+    "developer-tools",
+    "ai-coding"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepare": "npm run build",
+    "clean": "rm -rf dist",
+    "rebuild": "npm run clean && npm run build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test tests/*.test.ts",
+    "prepublishOnly": "npm run rebuild && npm test"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": ">=2.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@opencode/plugin": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@opencode/plugin": "^2.4.6",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

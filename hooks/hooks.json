@@ -1,0 +1,29 @@
+{
+  "description": "Timer Travel automatic pre-action workspace snapshots without touching Git",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/dist/adapters/hooks/runner.js\" --event pre-prompt",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/dist/adapters/hooks/runner.js\" --event pre-tool",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
