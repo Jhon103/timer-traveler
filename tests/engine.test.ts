@@ -203,8 +203,10 @@ describe("Timer Travel SnapshotEngine", () => {
       const undone = await engine.undo();
       assert.equal(undone.targetSnapshot.seq, 1);
       assert.equal(await readFile(scriptPath, "utf8"), "#!/bin/sh\necho v1\n");
-      const modeAfter = (await stat(scriptPath)).mode & 0o777;
-      assert.equal(modeAfter, 0o755);
+      if (process.platform !== "win32") {
+        const modeAfter = (await stat(scriptPath)).mode & 0o777;
+        assert.equal(modeAfter, 0o755);
+      }
       assert.equal(
         await readFile(path.join(sandbox.workspaceDir, "ignored.log"), "utf8"),
         "updated ignored log\n",

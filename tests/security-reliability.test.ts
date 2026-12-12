@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, it } from "node:test";
 import { SnapshotEngine, scanWorkspace, withFileLock } from "../dist/core/index.js";
 import { installForHarness } from "../dist/adapters/installer/index.js";
@@ -35,7 +36,7 @@ describe("Security, Integrity & Reliability Hardening", () => {
     const sb = await createSandbox();
     try {
       await writeFile(path.join(sb.workspace, "base.txt"), "initial\n");
-      const enginePath = path.resolve("dist/core/index.js");
+      const engineUrl = pathToFileURL(path.resolve("dist/core/index.js")).href;
 
       // Spawn 4 concurrent child processes writing distinct files and capturing snapshots simultaneously
       const workers = Array.from({ length: 4 }, (_, idx) => {
@@ -43,7 +44,7 @@ describe("Security, Integrity & Reliability Hardening", () => {
           const code = `
             import { writeFile } from "node:fs/promises";
             import path from "node:path";
-            import { SnapshotEngine } from ${JSON.stringify(enginePath)};
+            import { SnapshotEngine } from ${JSON.stringify(engineUrl)};
             const engine = new SnapshotEngine({
               workspaceDir: ${JSON.stringify(sb.workspace)},
               storageRoot: ${JSON.stringify(sb.storage)},

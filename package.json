@@ -82,10 +82,10 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepare": "npm run build",
-    "clean": "rm -rf dist",
+    "clean": "rm -rf dist .test-dist",
     "rebuild": "npm run clean && npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test tests/*.test.ts",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --test .test-dist/*.test.js",
     "prepublishOnly": "npm run rebuild && npm test"
   },
   "peerDependencies": {
