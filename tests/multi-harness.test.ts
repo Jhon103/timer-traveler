@@ -221,7 +221,15 @@ describe("Universal MCP Stdio Server", () => {
       const promptNames = (promptsRes.result as { prompts: Array<{ name: string }> }).prompts.map((p) => p.name);
       assert.ok(promptNames.includes("timer-travel"));
 
+      const exited = new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolve();
+        } else {
+          child.once("exit", () => resolve());
+        }
+      });
       child.kill();
+      await exited;
     } finally {
       await sb.cleanup();
     }

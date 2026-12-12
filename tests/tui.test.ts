@@ -116,9 +116,11 @@ describe("OpenCode TUI Plugin Integration", () => {
 
       const cleanup = await tuiPlugin.setup(mockCtx as never);
 
-      // Verify all 4 commands registered properly
+      // Verify all 4 commands registered properly (/tt is primary so /tt + Enter opens Timeline first)
       const slashNames = registeredCommands.map((c) => c.slash?.name).filter(Boolean);
-      assert.deepEqual(slashNames, ["timer-travel", "snapshot", "tt-undo", "tt-config"]);
+      assert.deepEqual(slashNames, ["tt", "snapshot", "timer-undo", "timer-config"]);
+      const openAliases = registeredCommands[0]?.slash?.aliases ?? [];
+      assert.ok(openAliases.includes("timer-travel"));
 
       // Execute /timer-travel command
       const openCmd = registeredCommands.find((c) => c.id === "timer-travel.open");

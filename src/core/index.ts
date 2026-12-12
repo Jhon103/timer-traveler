@@ -14,7 +14,12 @@ export {
   type ConfigPreset,
 } from "./config.js";
 export { buildDetailedDiff, compareFileTrees, isBinaryBuffer } from "./diff.js";
-export { SnapshotEngine, type SnapshotEngineOptions } from "./engine.js";
+export {
+  SnapshotEngine,
+  type QuickTimelineCounts,
+  type SnapshotEngineOptions,
+} from "./engine.js";
+export { withFileLock, type FileLockOptions } from "./lock.js";
 export {
   formatBytes,
   formatClockTime,

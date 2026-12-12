@@ -82,7 +82,13 @@ async function printTimeline(engine: SnapshotEngine): Promise<void> {
     : status.activeSnapshotSeq
       ? `sincronizada con #${status.activeSnapshotSeq}`
       : "sin snapshots aún";
-  console.log(`   ● VERSIÓN ACTUAL: ${liveState}\n`);
+  console.log(`   ● VERSIÓN ACTUAL: ${liveState}`);
+  if (status.skippedLargeFiles > 0) {
+    console.log(
+      `   ⚠ ${status.skippedLargeFiles} archivo(s) > ${status.config.maxFileSizeMB} MB omitido(s) del respaldo`,
+    );
+  }
+  console.log("");
 
   if (status.snapshots.length === 0) {
     console.log("   (No hay snapshots guardados todavía. Usa 'timer-travel save' para crear uno.)\n");

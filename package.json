@@ -1,7 +1,15 @@
 {
   "name": "timer-travel",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Automatic pre-action workspace snapshots and instant interactive rewind without polluting Git history. Works across OpenCode v2, Claude Code, Codex CLI, Gemini CLI, Cursor, and any MCP client.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Jhon103/timer-traveler.git"
+  },
+  "homepage": "https://github.com/Jhon103/timer-traveler#readme",
+  "bugs": {
+    "url": "https://github.com/Jhon103/timer-traveler/issues"
+  },
   "license": "MIT",
   "type": "module",
   "main": "./dist/adapters/opencode/server.js",
@@ -74,10 +82,10 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepare": "npm run build",
-    "clean": "rm -rf dist",
+    "clean": "rm -rf dist .test-dist",
     "rebuild": "npm run clean && npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test tests/*.test.ts",
+    "test": "npm run build && tsc -p tsconfig.test.json && node -e \"const fs=require('fs'),cp=require('child_process');const files=fs.readdirSync('.test-dist').filter(f=>f.endsWith('.test.js')).map(f=>'.test-dist/'+f);process.exit(cp.spawnSync(process.execPath,['--test',...files],{stdio:'inherit'}).status??1)\"",
     "prepublishOnly": "npm run rebuild && npm test"
   },
   "peerDependencies": {

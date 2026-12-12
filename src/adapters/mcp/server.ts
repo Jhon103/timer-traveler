@@ -16,7 +16,7 @@ import {
 } from "../../core/index.js";
 
 const SERVER_NAME = "timer-travel";
-const SERVER_VERSION = "0.2.0";
+const SERVER_VERSION = "0.3.0";
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 
 interface JsonRpcRequest {
@@ -256,11 +256,16 @@ export async function executeMcpTool(
             ? `sincronizada con #${status.activeSnapshotSeq}`
             : "sin snapshots aún";
 
+        const skippedNote =
+          status.skippedLargeFiles > 0
+            ? `\nAviso: ${status.skippedLargeFiles} archivo(s) > ${status.config.maxFileSizeMB} MB omitido(s).`
+            : "";
+
         const header = [
           `⏱ Timer Travel — ${status.workspaceDir}`,
           `Capacidad: ${status.stats.snapshotCount}/${status.config.maxSnapshots} snapshots | Disco: ${formatBytes(status.stats.diskBytes)} (${status.stats.blobCount} blobs únicos)`,
           `Auto-captura: ${status.config.autoCapture ? "ACTIVA" : "PAUSADA"} | Respaldo antes de rebobinar: ${status.config.saveBeforeRewind ? "ON" : "OFF"}`,
-          `● VERSIÓN ACTUAL: ${liveState}`,
+          `● VERSIÓN ACTUAL: ${liveState}${skippedNote}`,
         ].join("\n");
 
         if (status.snapshots.length === 0) {

@@ -189,22 +189,29 @@ export async function handleHookPayload(
   };
 }
 
-async function readStdinWithTimeout(timeoutMs = 1200): Promise<string> {
+async function readStdinWithTimeout(idleMs = 250, maxMs = 1200): Promise<string> {
   if (process.stdin.isTTY) return "";
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let settled = false;
+    let receivedData = false;
 
     const finish = () => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearTimeout(idleTimer);
+      clearTimeout(hardTimer);
       process.stdin.removeAllListeners();
       resolve(Buffer.concat(chunks).toString("utf8"));
     };
 
-    const timer = setTimeout(finish, timeoutMs);
+    const idleTimer = setTimeout(() => {
+      if (!receivedData) finish();
+    }, idleMs);
+    const hardTimer = setTimeout(finish, maxMs);
+
     process.stdin.on("data", (chunk: Buffer | string) => {
+      receivedData = true;
       chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
     });
     process.stdin.on("end", finish);
