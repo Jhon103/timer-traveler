@@ -2,6 +2,7 @@
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  MAX_DISK_MB,
   MAX_FILE_SIZE_MB,
   MAX_SNAPSHOTS,
   MIN_FILE_SIZE_MB,
@@ -12,11 +13,12 @@ import {
   formatDiffBadge,
   formatRelativeTime,
   formatTriggerBadge,
+  type CompressionMode,
   type TimerTravelConfigPatch,
 } from "../../core/index.js";
 
 const SERVER_NAME = "timer-travel";
-const SERVER_VERSION = "0.3.0";
+const SERVER_VERSION = "0.4.0-exp.1";
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 
 interface JsonRpcRequest {
@@ -102,7 +104,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "timer_travel_restore",
     description:
-      "Rewind or travel the workspace to a saved snapshot (#N or snapshot ID). Automatically saves a safety backup of live edits first without touching Git.",
+      "Rewind or travel the workspace (or specific files) to a saved snapshot (#N or snapshot ID). Automatically saves a safety backup of live edits first without touching Git.",
     inputSchema: {
       type: "object",
       properties: {
@@ -111,12 +113,72 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           type: "string",
           description: "Snapshot sequence number (e.g. '2' or '#2') or snapshot ID.",
         },
+        files: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional list of relative file paths to restore selectively without touching the rest of the project.",
+        },
         skipSafetySnapshot: {
           type: "boolean",
           description: "Skip saving an automatic backup of live edits before rewinding.",
         },
       },
       required: ["snapshot"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "timer_travel_pin",
+    description:
+      "Pin or unpin a snapshot so it is protected from automatic eviction when maxSnapshots or maxDiskMB is reached.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...WORKSPACE_PROP,
+        snapshot: {
+          type: "string",
+          description: "Snapshot sequence number (e.g. '2' or '#2') or snapshot ID.",
+        },
+        pinned: {
+          type: "boolean",
+          description: "True to pin/protect, false to unpin (default true).",
+        },
+      },
+      required: ["snapshot"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "timer_travel_optimize",
+    description:
+      "Recompress existing snapshot blobs using the chosen or configured compression codec (auto/zstd/brotli/gzip/none) and remove orphaned blobs to save disk space.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...WORKSPACE_PROP,
+        compression: {
+          type: "string",
+          enum: ["auto", "zstd", "brotli", "gzip", "none"],
+          description: "Optional compression codec override for optimization.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "timer_travel_doctor",
+    description:
+      "Verify SHA-256 cryptographic integrity of all snapshot blobs, manifests, and index health. Pass repair: true to clean orphaned/corrupt entries.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...WORKSPACE_PROP,
+        repair: {
+          type: "boolean",
+          description: "Repair issues and clean orphaned/broken entries (default false).",
+        },
+      },
       additionalProperties: false,
     },
   },
@@ -141,6 +203,19 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         maxSnapshots: {
           type: "number",
           description: `Maximum number of snapshots to retain (${MIN_SNAPSHOTS}-${MAX_SNAPSHOTS}).`,
+        },
+        maxDiskMB: {
+          type: "number",
+          description: `Optional disk budget in MB (0 = unlimited, 1-${MAX_DISK_MB}).`,
+        },
+        compression: {
+          type: "string",
+          enum: ["auto", "zstd", "brotli", "gzip", "none"],
+          description: "Blob compression codec (default 'auto').",
+        },
+        excludeSensitiveFiles: {
+          type: "boolean",
+          description: "Protect .env, private keys, and credentials by excluding them automatically (default true).",
         },
         autoCapture: {
           type: "boolean",
@@ -331,16 +406,51 @@ export async function executeMcpTool(
         const ref = typeof args.snapshot === "string" ? args.snapshot : "";
         if (!ref) throw new Error("Debes especificar el parámetro 'snapshot' (ej: '#2').");
         const id = await resolveSnapshotId(engine, ref);
+        const files = Array.isArray(args.files)
+          ? args.files.filter((v): v is string => typeof v === "string")
+          : undefined;
         const res = await engine.restore(id, {
           skipSafetySnapshot:
             typeof args.skipSafetySnapshot === "boolean" ? args.skipSafetySnapshot : false,
+          files,
         });
         const safety = res.safetySnapshot
           ? `\nRespaldo automático guardado: #${res.safetySnapshot.seq} ("${res.safetySnapshot.label}")`
           : "";
+        const scopeLabel = res.partial ? "Restauración parcial desde" : "Rebobinado a";
         return {
-          text: `Rebobinado a #${res.targetSnapshot.seq} ("${res.targetSnapshot.label}"): ${res.restoredCount} restaurados, ${res.createdCount} recreados, ${res.deletedCount} eliminados, ${res.unchangedCount} sin cambios.${safety}\nGit no fue modificado.`,
+          text: `${scopeLabel} #${res.targetSnapshot.seq} ("${res.targetSnapshot.label}"): ${res.restoredCount} restaurados, ${res.createdCount} recreados, ${res.deletedCount} eliminados, ${res.unchangedCount} sin cambios.${safety}\nGit no fue modificado.`,
         };
+      }
+
+      case "timer_travel_pin": {
+        const ref = typeof args.snapshot === "string" ? args.snapshot : "";
+        if (!ref) throw new Error("Debes especificar el parámetro 'snapshot' (ej: '#2').");
+        const id = await resolveSnapshotId(engine, ref);
+        const pinned = typeof args.pinned === "boolean" ? args.pinned : true;
+        const res = await engine.pinSnapshot(id, pinned);
+        return {
+          text: pinned
+            ? `Snapshot #${res.snapshot.seq} fijado (protegido contra rotación automática).`
+            : `Snapshot #${res.snapshot.seq} desfijado.`,
+        };
+      }
+
+      case "timer_travel_optimize": {
+        const mode =
+          typeof args.compression === "string"
+            ? (args.compression as CompressionMode)
+            : undefined;
+        const res = await engine.optimize(mode);
+        return {
+          text: `Almacén optimizado (modo '${res.compression}'): ${res.blobsProcessed} blobs revisados, ${res.blobsRecompressed} recomprimidos, ${res.orphansRemoved} huérfanos eliminados. Disco: ${formatBytes(res.bytesBefore)} -> ${formatBytes(res.bytesAfter)} (ahorro: ${formatBytes(res.bytesSaved)}).`,
+        };
+      }
+
+      case "timer_travel_doctor": {
+        const repair = typeof args.repair === "boolean" ? args.repair : false;
+        const report = await engine.doctor({ repair });
+        return { text: JSON.stringify(report, null, 2) };
       }
 
       case "timer_travel_undo": {
@@ -356,6 +466,15 @@ export async function executeMcpTool(
       case "timer_travel_config": {
         const patch: TimerTravelConfigPatch = {
           maxSnapshots: typeof args.maxSnapshots === "number" ? args.maxSnapshots : undefined,
+          maxDiskMB: typeof args.maxDiskMB === "number" ? args.maxDiskMB : undefined,
+          compression:
+            typeof args.compression === "string"
+              ? (args.compression as CompressionMode)
+              : undefined,
+          excludeSensitiveFiles:
+            typeof args.excludeSensitiveFiles === "boolean"
+              ? args.excludeSensitiveFiles
+              : undefined,
           autoCapture: typeof args.autoCapture === "boolean" ? args.autoCapture : undefined,
           captureBeforePrompt:
             typeof args.captureBeforePrompt === "boolean" ? args.captureBeforePrompt : undefined,

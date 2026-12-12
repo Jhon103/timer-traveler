@@ -1,17 +1,29 @@
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { TimerTravelConfig, TimerTravelConfigPatch } from "./types.js";
+import type { CompressionMode, TimerTravelConfig, TimerTravelConfigPatch } from "./types.js";
 
 export const MIN_SNAPSHOTS = 2;
 export const MAX_SNAPSHOTS = 500;
 export const MIN_FILE_SIZE_MB = 0.1;
 export const MAX_FILE_SIZE_MB = 200;
+export const MAX_DISK_MB = 10_000;
+
+export const VALID_COMPRESSION_MODES: readonly CompressionMode[] = [
+  "auto",
+  "brotli",
+  "zstd",
+  "gzip",
+  "none",
+];
 
 export const DEFAULT_CONFIG: TimerTravelConfig = {
   maxSnapshots: 20,
+  maxDiskMB: 0,
+  compression: "auto",
+  excludeSensitiveFiles: true,
   autoCapture: true,
   captureBeforePrompt: true,
   saveBeforeRewind: true,
@@ -104,6 +116,18 @@ export function sanitizeConfig(
       : base.maxSnapshots;
   const maxSnapshots = Math.min(MAX_SNAPSHOTS, Math.max(MIN_SNAPSHOTS, rawMax));
 
+  const rawMaxDisk =
+    typeof input.maxDiskMB === "number" && Number.isFinite(input.maxDiskMB)
+      ? Math.round(input.maxDiskMB)
+      : base.maxDiskMB;
+  const maxDiskMB = rawMaxDisk <= 0 ? 0 : Math.min(MAX_DISK_MB, Math.max(1, rawMaxDisk));
+
+  const compression: CompressionMode =
+    typeof input.compression === "string" &&
+    (VALID_COMPRESSION_MODES as readonly string[]).includes(input.compression)
+      ? (input.compression as CompressionMode)
+      : base.compression;
+
   const rawMaxSize =
     typeof input.maxFileSizeMB === "number" && Number.isFinite(input.maxFileSizeMB)
       ? input.maxFileSizeMB
@@ -126,6 +150,12 @@ export function sanitizeConfig(
 
   return {
     maxSnapshots,
+    maxDiskMB,
+    compression,
+    excludeSensitiveFiles:
+      typeof input.excludeSensitiveFiles === "boolean"
+        ? input.excludeSensitiveFiles
+        : base.excludeSensitiveFiles,
     autoCapture:
       typeof input.autoCapture === "boolean" ? input.autoCapture : base.autoCapture,
     captureBeforePrompt:
@@ -145,11 +175,34 @@ export function sanitizeConfig(
   };
 }
 
-export async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
+export async function ensurePrivateDir(dirPath: string): Promise<void> {
+  await mkdir(dirPath, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    await chmod(dirPath, 0o700).catch(() => {});
+  }
+}
+
+export async function atomicWriteJson(
+  filePath: string,
+  data: unknown,
+  options?: { readonly keepBackup?: boolean },
+): Promise<void> {
+  await ensurePrivateDir(path.dirname(filePath));
+  if (options?.keepBackup && existsSync(filePath)) {
+    await copyFile(filePath, `${filePath}.bak`).catch(() => {});
+    if (process.platform !== "win32") {
+      await chmod(`${filePath}.bak`, 0o600).catch(() => {});
+    }
+  }
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
-  await writeFile(tmpPath, JSON.stringify(data, null, 2) + "\n", "utf8");
+  await writeFile(tmpPath, JSON.stringify(data, null, 2) + "\n", {
+    encoding: "utf8",
+    mode: 0o600,
+  });
   await rename(tmpPath, filePath);
+  if (process.platform !== "win32") {
+    await chmod(filePath, 0o600).catch(() => {});
+  }
 }
 
 export async function loadProjectConfig(
@@ -174,5 +227,5 @@ export async function saveProjectConfig(
   config: TimerTravelConfig,
 ): Promise<void> {
   const configPath = path.join(projectStorageDir, "config.json");
-  await atomicWriteJson(configPath, config);
+  await atomicWriteJson(configPath, config, { keepBackup: true });
 }

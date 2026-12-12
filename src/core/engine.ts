@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, readdir, readFile, rm, rmdir, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   atomicWriteJson,
   canonicalizeWorkspaceDir,
+  ensurePrivateDir,
   loadProjectConfig,
   resolveProjectStorageDir,
   sanitizeConfig,
@@ -17,8 +18,12 @@ import { scanWorkspace } from "./scanner.js";
 import type {
   CaptureOptions,
   CaptureResult,
+  CompressionMode,
   DiffCounts,
+  DoctorIssue,
+  DoctorReport,
   FileEntry,
+  OptimizeResult,
   RewindFileAction,
   RewindOptions,
   RewindResult,
@@ -60,6 +65,12 @@ const EMPTY_DIFF: DiffCounts = {
   sampleFiles: [],
 };
 
+const WINDOWS_RESERVED_SEGMENT = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+function normalizeRelPosix(p: string): string {
+  return p.replaceAll("\\", "/").replace(/^\/+/, "").replace(/\/+$/, "");
+}
+
 export class SnapshotEngine {
   readonly workspaceDir: string;
   readonly storageDir: string;
@@ -100,33 +111,115 @@ export class SnapshotEngine {
     return path.join(this.snapshotsDir, `${snapshotId}.json`);
   }
 
-  private async loadIndex(): Promise<ProjectIndex> {
+  private parseIndexRaw(raw: string): ProjectIndex | null {
     try {
-      const raw = await readFile(this.indexPath, "utf8");
       const parsed = JSON.parse(raw) as ProjectIndex;
       if (parsed && Array.isArray(parsed.snapshots)) {
         return {
           version: 1,
           workspaceDir: this.workspaceDir,
-          nextSeq: typeof parsed.nextSeq === "number" ? parsed.nextSeq : parsed.snapshots.length + 1,
+          nextSeq:
+            typeof parsed.nextSeq === "number" && Number.isFinite(parsed.nextSeq)
+              ? parsed.nextSeq
+              : parsed.snapshots.length + 1,
           activeSnapshotId: parsed.activeSnapshotId ?? null,
           snapshots: parsed.snapshots,
         };
       }
     } catch {
-      // Fresh project index
+      return null;
     }
+    return null;
+  }
+
+  private async reconstructIndexFromManifests(): Promise<ProjectIndex | null> {
+    if (!existsSync(this.snapshotsDir)) return null;
+    try {
+      const entries = await readdir(this.snapshotsDir, { withFileTypes: true });
+      const recovered: SnapshotSummary[] = [];
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+        try {
+          const raw = await readFile(path.join(this.snapshotsDir, entry.name), "utf8");
+          const manifest = JSON.parse(raw) as SnapshotManifest;
+          if (manifest && typeof manifest.id === "string" && typeof manifest.seq === "number") {
+            const { files: _files, ...summary } = manifest;
+            recovered.push(summary);
+          }
+        } catch {
+          // Skip corrupt individual manifest
+        }
+      }
+      if (recovered.length === 0) return null;
+      recovered.sort((a, b) => a.seq - b.seq);
+      const maxSeq = recovered[recovered.length - 1]!.seq;
+      return {
+        version: 1,
+        workspaceDir: this.workspaceDir,
+        nextSeq: maxSeq + 1,
+        activeSnapshotId: recovered[recovered.length - 1]!.id,
+        snapshots: recovered,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async loadIndexWithMeta(): Promise<{
+    readonly index: ProjectIndex;
+    readonly recovered: boolean;
+  }> {
+    // 1. Primary index.json
+    if (existsSync(this.indexPath)) {
+      try {
+        const raw = await readFile(this.indexPath, "utf8");
+        const parsed = this.parseIndexRaw(raw);
+        if (parsed) return { index: parsed, recovered: false };
+      } catch {
+        // Fall through to backup recovery
+      }
+    }
+
+    // 2. Fallback to index.json.bak
+    const backupPath = `${this.indexPath}.bak`;
+    if (existsSync(backupPath)) {
+      try {
+        const raw = await readFile(backupPath, "utf8");
+        const parsed = this.parseIndexRaw(raw);
+        if (parsed) return { index: parsed, recovered: true };
+      } catch {
+        // Fall through to manifest reconstruction
+      }
+    }
+
+    // 3. Fallback: reconstruct from snapshots/*.json if primary & backup are damaged
+    const reconstructed = await this.reconstructIndexFromManifests();
+    if (reconstructed) {
+      return { index: reconstructed, recovered: true };
+    }
+
     return {
-      version: 1,
-      workspaceDir: this.workspaceDir,
-      nextSeq: 1,
-      activeSnapshotId: null,
-      snapshots: [],
+      index: {
+        version: 1,
+        workspaceDir: this.workspaceDir,
+        nextSeq: 1,
+        activeSnapshotId: null,
+        snapshots: [],
+      },
+      recovered: false,
     };
   }
 
+  private async loadIndex(): Promise<ProjectIndex> {
+    const { index, recovered } = await this.loadIndexWithMeta();
+    if (recovered) {
+      await this.saveIndex(index).catch(() => {});
+    }
+    return index;
+  }
+
   private async saveIndex(index: ProjectIndex): Promise<void> {
-    await atomicWriteJson(this.indexPath, index);
+    await atomicWriteJson(this.indexPath, index, { keepBackup: true });
   }
 
   private async loadManifest(snapshotId: string): Promise<SnapshotManifest | null> {
@@ -142,7 +235,10 @@ export class SnapshotEngine {
     await atomicWriteJson(this.manifestPath(manifest.id), manifest);
   }
 
-  private async persistMissingBlobs(files: Readonly<Record<string, FileEntry>>): Promise<void> {
+  private async persistMissingBlobs(
+    files: Readonly<Record<string, FileEntry>>,
+    compression: CompressionMode,
+  ): Promise<void> {
     const written = new Set<string>();
     for (const entry of Object.values(files)) {
       if (written.has(entry.hash) || this.objectStore.hasBlob(entry.hash)) {
@@ -150,36 +246,61 @@ export class SnapshotEngine {
       }
       const absPath = this.safeResolveWorkspacePath(entry.path);
       const content = await readFile(absPath);
-      await this.objectStore.putBlob(content, entry.hash);
+      await this.objectStore.putBlob(content, entry.hash, {
+        compression,
+        relPath: entry.path,
+      });
       written.add(entry.hash);
     }
   }
 
-  private async runGarbageCollection(index: ProjectIndex): Promise<void> {
-    const referenced = new Set<string>();
+  private async collectReferencedHashes(
+    index: ProjectIndex,
+  ): Promise<{ readonly hashes: Set<string>; readonly hints: Map<string, string> }> {
+    const hashes = new Set<string>();
+    const hints = new Map<string, string>();
     for (const summary of index.snapshots) {
       const manifest = await this.loadManifest(summary.id);
       if (!manifest) continue;
       for (const file of Object.values(manifest.files)) {
-        referenced.add(file.hash);
+        hashes.add(file.hash);
+        if (!hints.has(file.hash)) {
+          hints.set(file.hash, file.path);
+        }
       }
     }
-    await this.objectStore.garbageCollect(referenced);
+    return { hashes, hints };
+  }
+
+  private async runGarbageCollection(index: ProjectIndex): Promise<number> {
+    const { hashes } = await this.collectReferencedHashes(index);
+    return this.objectStore.garbageCollect(hashes);
+  }
+
+  private isProtectedFromEviction(
+    snapshot: SnapshotSummary,
+    protectedIds?: ReadonlySet<string>,
+  ): boolean {
+    if (snapshot.pinned) return true;
+    if (protectedIds && protectedIds.has(snapshot.id)) return true;
+    return false;
   }
 
   private async enforceRetention(
     index: ProjectIndex,
-    maxSnapshots: number,
+    config: TimerTravelConfig,
     protectedIds?: ReadonlySet<string>,
   ): Promise<number> {
     let evicted = 0;
-    while (index.snapshots.length > maxSnapshots) {
-      // Evict the oldest snapshot that is not protected (e.g. active rewind target)
-      let evictIdx = index.snapshots.findIndex(
-        (s) => !(protectedIds && protectedIds.has(s.id)),
+
+    // 1. Enforce maxSnapshots (evicting oldest non-pinned, non-protected snapshot first)
+    while (index.snapshots.length > config.maxSnapshots) {
+      const evictIdx = index.snapshots.findIndex(
+        (s) => !this.isProtectedFromEviction(s, protectedIds),
       );
       if (evictIdx === -1) {
-        evictIdx = 0;
+        // All remaining snapshots are pinned or explicitly protected; do not destroy them
+        break;
       }
       const [removed] = index.snapshots.splice(evictIdx, 1);
       if (!removed) break;
@@ -189,9 +310,34 @@ export class SnapshotEngine {
       }
       await rm(this.manifestPath(removed.id), { force: true }).catch(() => {});
     }
+
     if (evicted > 0) {
       await this.runGarbageCollection(index);
     }
+
+    // 2. Enforce optional maxDiskMB budget (when > 0)
+    if (config.maxDiskMB > 0) {
+      const budgetBytes = config.maxDiskMB * 1024 * 1024;
+      while (index.snapshots.length > 1) {
+        const usage = await this.objectStore.getDiskUsage();
+        if (usage.diskBytes <= budgetBytes) break;
+
+        const evictIdx = index.snapshots.findIndex(
+          (s) => !this.isProtectedFromEviction(s, protectedIds),
+        );
+        if (evictIdx === -1) break;
+
+        const [removed] = index.snapshots.splice(evictIdx, 1);
+        if (!removed) break;
+        evicted++;
+        if (index.activeSnapshotId === removed.id) {
+          index.activeSnapshotId = index.snapshots[0]?.id ?? null;
+        }
+        await rm(this.manifestPath(removed.id), { force: true }).catch(() => {});
+        await this.runGarbageCollection(index);
+      }
+    }
+
     return evicted;
   }
 
@@ -227,11 +373,36 @@ export class SnapshotEngine {
 
       const index = await this.loadIndex();
       const protectedIds = index.activeSnapshotId ? new Set([index.activeSnapshotId]) : undefined;
-      const evictedCount = await this.enforceRetention(index, updated.maxSnapshots, protectedIds);
+      const evictedCount = await this.enforceRetention(index, updated, protectedIds);
       if (evictedCount > 0) {
         await this.saveIndex(index);
       }
       return { config: updated, evictedCount };
+    });
+  }
+
+  async pinSnapshot(
+    snapshotId: string,
+    pinned: boolean,
+  ): Promise<{ readonly snapshot: SnapshotSummary }> {
+    return this.withLock(async () => {
+      const index = await this.loadIndex();
+      const idx = index.snapshots.findIndex((s) => s.id === snapshotId);
+      if (idx === -1) {
+        throw new Error(`Snapshot no encontrado: ${snapshotId}`);
+      }
+      const updatedSummary: SnapshotSummary = {
+        ...index.snapshots[idx]!,
+        pinned,
+      };
+      index.snapshots[idx] = updatedSummary;
+
+      const manifest = await this.loadManifest(snapshotId);
+      if (manifest) {
+        await this.saveManifest({ ...manifest, pinned });
+      }
+      await this.saveIndex(index);
+      return { snapshot: updatedSummary };
     });
   }
 
@@ -264,8 +435,7 @@ export class SnapshotEngine {
         };
       }
 
-      // Persist missing blobs one by one to keep memory footprint flat even on large repos
-      await this.persistMissingBlobs(scanned.files);
+      await this.persistMissingBlobs(scanned.files, config.compression);
 
       const diffFromPrevious = latestManifest
         ? compareFileTrees(latestManifest.files, scanned.files)
@@ -292,7 +462,11 @@ export class SnapshotEngine {
         treeHash: scanned.treeHash,
         fileCount: scanned.fileCount,
         totalBytes: scanned.totalBytes,
+        ...(options.pinned ? { pinned: true } : {}),
         ...(scanned.skippedLargeFiles > 0 ? { skippedLargeFiles: scanned.skippedLargeFiles } : {}),
+        ...(scanned.skippedSensitiveFiles > 0
+          ? { skippedSensitiveFiles: scanned.skippedSensitiveFiles }
+          : {}),
         diffFromPrevious,
       };
 
@@ -305,11 +479,7 @@ export class SnapshotEngine {
       index.snapshots.push(summary);
       index.activeSnapshotId = id;
 
-      const evictedCount = await this.enforceRetention(
-        index,
-        config.maxSnapshots,
-        new Set([id]),
-      );
+      const evictedCount = await this.enforceRetention(index, config, new Set([id]));
       await this.saveIndex(index);
 
       return {
@@ -365,9 +535,29 @@ export class SnapshotEngine {
         liveTreeHash: scanned.treeHash,
         liveChanges,
         skippedLargeFiles: scanned.skippedLargeFiles,
+        skippedSensitiveFiles: scanned.skippedSensitiveFiles,
         snapshots: [...index.snapshots].reverse(),
       };
     });
+  }
+
+  private async atomicWriteWorkspaceFile(
+    absPath: string,
+    content: Buffer,
+    mode: number,
+  ): Promise<void> {
+    await mkdir(path.dirname(absPath), { recursive: true });
+    const tmpPath = `${absPath}.tt-tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    await writeFile(tmpPath, content);
+    if (process.platform !== "win32") {
+      await chmod(tmpPath, mode).catch(() => {});
+    }
+    try {
+      await rename(tmpPath, absPath);
+    } catch (err) {
+      await rm(tmpPath, { force: true }).catch(() => {});
+      throw err;
+    }
   }
 
   private async restoreUnlocked(
@@ -385,6 +575,12 @@ export class SnapshotEngine {
       throw new Error(`El manifiesto del snapshot #${targetSummary.seq} no está disponible.`);
     }
 
+    const selectedFiles =
+      options?.files && options.files.length > 0
+        ? new Set(options.files.map(normalizeRelPosix).filter(Boolean))
+        : null;
+    const isPartial = selectedFiles !== null;
+
     const latest = index.snapshots[index.snapshots.length - 1] ?? null;
     const latestManifest = latest ? await this.loadManifest(latest.id) : null;
 
@@ -393,23 +589,36 @@ export class SnapshotEngine {
       canReuseCachedHash: (hash) => this.objectStore.hasBlob(hash),
     });
 
-    // Pre-flight integrity & symlink safety check BEFORE modifying any workspace files
-    for (const [relPath, targetEntry] of Object.entries(targetManifest.files)) {
+    // Determine exact file sets to restore and delete (full or selective)
+    const filesToCheckRestore = isPartial
+      ? Object.entries(targetManifest.files).filter(([p]) => selectedFiles.has(p))
+      : Object.entries(targetManifest.files);
+
+    const filesToCheckDelete = isPartial
+      ? Array.from(selectedFiles).filter((p) => !targetManifest.files[p] && Boolean(live.files[p]))
+      : Object.keys(live.files).filter((p) => !targetManifest.files[p]);
+
+    // Pre-flight cryptographic integrity & symlink safety check BEFORE modifying any workspace files
+    const verifiedHashes = new Set<string>();
+    for (const [relPath, targetEntry] of filesToCheckRestore) {
       const absPath = this.safeResolveWorkspacePath(relPath);
       await this.assertNoSymlinkEscape(absPath);
 
       const liveEntry = live.files[relPath];
       if (!liveEntry || liveEntry.hash !== targetEntry.hash) {
-        if (!this.objectStore.hasBlob(targetEntry.hash)) {
-          throw new Error(
-            `Restauración abortada: falta el blob de contenido para "${relPath}" en el snapshot #${targetSummary.seq}. Ningún archivo fue modificado.`,
-          );
+        if (!verifiedHashes.has(targetEntry.hash)) {
+          const check = await this.objectStore.verifyBlob(targetEntry.hash);
+          if (!check.ok) {
+            throw new Error(
+              `Restauración abortada: el blob de "${relPath}" en el snapshot #${targetSummary.seq} está ${check.reason === "corrupt" ? "corrupto" : "ausente"}. Ningún archivo fue modificado.`,
+            );
+          }
+          verifiedHashes.add(targetEntry.hash);
         }
       }
     }
 
-    for (const relPath of Object.keys(live.files)) {
-      if (targetManifest.files[relPath]) continue;
+    for (const relPath of filesToCheckDelete) {
       const absPath = this.safeResolveWorkspacePath(relPath);
       await this.assertNoSymlinkEscape(absPath);
     }
@@ -421,10 +630,10 @@ export class SnapshotEngine {
     if (
       config.saveBeforeRewind &&
       !options?.skipSafetySnapshot &&
-      live.treeHash !== targetManifest.treeHash &&
+      (isPartial || live.treeHash !== targetManifest.treeHash) &&
       !alreadySavedInTimeline
     ) {
-      await this.persistMissingBlobs(live.files);
+      await this.persistMissingBlobs(live.files, config.compression);
       const diffFromPrevious = latestManifest
         ? compareFileTrees(latestManifest.files, live.files)
         : EMPTY_DIFF;
@@ -433,7 +642,9 @@ export class SnapshotEngine {
       safetySnapshot = {
         id: safetyId,
         seq,
-        label: `Respaldo automático antes de volver a #${targetSummary.seq}`,
+        label: isPartial
+          ? `Respaldo automático antes de restaurar ${selectedFiles.size} archivo(s) de #${targetSummary.seq}`
+          : `Respaldo automático antes de volver a #${targetSummary.seq}`,
         trigger: "auto-rewind-safety",
         action: "rewind",
         createdAt: Date.now(),
@@ -441,6 +652,9 @@ export class SnapshotEngine {
         fileCount: live.fileCount,
         totalBytes: live.totalBytes,
         ...(live.skippedLargeFiles > 0 ? { skippedLargeFiles: live.skippedLargeFiles } : {}),
+        ...(live.skippedSensitiveFiles > 0
+          ? { skippedSensitiveFiles: live.skippedSensitiveFiles }
+          : {}),
         diffFromPrevious,
       };
       await this.saveManifest({ ...safetySnapshot, files: live.files });
@@ -453,8 +667,8 @@ export class SnapshotEngine {
     let deletedCount = 0;
     let unchangedCount = 0;
 
-    // 1. Restore/create every file from the target snapshot
-    for (const [relPath, targetEntry] of Object.entries(targetManifest.files)) {
+    // 1. Atomically restore/create each file from the target snapshot
+    for (const [relPath, targetEntry] of filesToCheckRestore) {
       const liveEntry = live.files[relPath];
       if (liveEntry && liveEntry.hash === targetEntry.hash) {
         if (process.platform !== "win32" && liveEntry.mode !== targetEntry.mode) {
@@ -470,11 +684,7 @@ export class SnapshotEngine {
 
       const absPath = this.safeResolveWorkspacePath(relPath);
       const content = await this.objectStore.getBlob(targetEntry.hash);
-      await mkdir(path.dirname(absPath), { recursive: true });
-      await writeFile(absPath, content);
-      if (process.platform !== "win32") {
-        await chmod(absPath, targetEntry.mode).catch(() => {});
-      }
+      await this.atomicWriteWorkspaceFile(absPath, content, targetEntry.mode);
 
       if (liveEntry) {
         restoredCount++;
@@ -487,8 +697,7 @@ export class SnapshotEngine {
 
     // 2. Delete non-ignored live files that did not exist in the target snapshot
     const dirsToPrune = new Set<string>();
-    for (const relPath of Object.keys(live.files)) {
-      if (targetManifest.files[relPath]) continue;
+    for (const relPath of filesToCheckDelete) {
       const absPath = this.safeResolveWorkspacePath(relPath);
       await rm(absPath, { force: true });
       deletedCount++;
@@ -502,11 +711,15 @@ export class SnapshotEngine {
       await this.pruneEmptyDirsUpward(dir);
     }
 
-    index.activeSnapshotId = targetSummary.id;
-    // Protect both the restored snapshot and the freshly created safety backup from immediate eviction
+    if (!isPartial) {
+      index.activeSnapshotId = targetSummary.id;
+    }
+
+    // Protect restored snapshot, active snapshot, and freshly created safety backup from immediate eviction
     const protectedIds = new Set<string>([targetSummary.id]);
+    if (index.activeSnapshotId) protectedIds.add(index.activeSnapshotId);
     if (safetySnapshot) protectedIds.add(safetySnapshot.id);
-    await this.enforceRetention(index, config.maxSnapshots, protectedIds);
+    await this.enforceRetention(index, config, protectedIds);
     await this.saveIndex(index);
 
     changedFiles.sort((a, b) => a.path.localeCompare(b.path));
@@ -514,6 +727,7 @@ export class SnapshotEngine {
     return {
       targetSnapshot: targetSummary,
       safetySnapshot,
+      partial: isPartial,
       restoredCount,
       createdCount,
       deletedCount,
@@ -538,7 +752,6 @@ export class SnapshotEngine {
         throw new Error("Todavía no hay snapshots guardados para rebobinar.");
       }
 
-      // index.snapshots is oldest-first
       const activeIdx = index.activeSnapshotId
         ? index.snapshots.findIndex((s) => s.id === index.activeSnapshotId)
         : index.snapshots.length - 1;
@@ -551,17 +764,160 @@ export class SnapshotEngine {
         canReuseCachedHash: (hash) => this.objectStore.hasBlob(hash),
       });
 
-      // If live workspace has unsaved edits relative to the active snapshot, restore the active snapshot first
       if (activeSummary.treeHash !== live.treeHash) {
         return this.restoreUnlocked(index, config, activeSummary.id);
       }
 
-      // Otherwise step back to the immediately older snapshot
       const previous = index.snapshots[effectiveActiveIdx - 1];
       if (!previous) {
         throw new Error("Ya estás en el snapshot más antiguo disponible.");
       }
       return this.restoreUnlocked(index, config, previous.id);
+    });
+  }
+
+  async optimize(modeOverride?: CompressionMode): Promise<OptimizeResult> {
+    return this.withLock(async () => {
+      const config = await loadProjectConfig(this.storageDir, this.initialConfig);
+      const mode = modeOverride ?? config.compression;
+      const index = await this.loadIndex();
+      const { hashes, hints } = await this.collectReferencedHashes(index);
+      const res = await this.objectStore.optimizeBlobs(mode, hashes, hints);
+      return {
+        compression: mode,
+        blobsProcessed: res.blobsProcessed,
+        blobsRecompressed: res.blobsRecompressed,
+        orphansRemoved: res.orphansRemoved,
+        bytesBefore: res.bytesBefore,
+        bytesAfter: res.bytesAfter,
+        bytesSaved: Math.max(0, res.bytesBefore - res.bytesAfter),
+      };
+    });
+  }
+
+  async doctor(options?: { readonly repair?: boolean }): Promise<DoctorReport> {
+    return this.withLock(async () => {
+      const repair = options?.repair ?? false;
+      const issues: DoctorIssue[] = [];
+      let repairedItems = 0;
+
+      const { index, recovered } = await this.loadIndexWithMeta();
+      if (recovered) {
+        issues.push({
+          severity: "warning",
+          code: "INDEX_RECOVERED",
+          message: "El índice principal se recuperó desde respaldo o manifiestos.",
+        });
+        if (repair) {
+          await this.saveIndex(index);
+          repairedItems++;
+        }
+      }
+
+      if (repair) {
+        await ensurePrivateDir(this.storageDir);
+      }
+
+      const validSnapshots: SnapshotSummary[] = [];
+      const referencedHashes = new Set<string>();
+      const verifiedCache = new Map<string, boolean>();
+      let missingBlobs = 0;
+      let corruptBlobs = 0;
+      let blobsVerified = 0;
+
+      for (const summary of index.snapshots) {
+        const manifest = await this.loadManifest(summary.id);
+        if (!manifest) {
+          issues.push({
+            severity: "error",
+            code: "MISSING_MANIFEST",
+            message: `Manifiesto faltante o corrupto para snapshot #${summary.seq} (${summary.id}).`,
+          });
+          if (repair) {
+            repairedItems++;
+          } else {
+            validSnapshots.push(summary);
+          }
+          continue;
+        }
+
+        let snapshotHealthy = true;
+        for (const file of Object.values(manifest.files)) {
+          referencedHashes.add(file.hash);
+          if (verifiedCache.has(file.hash)) {
+            if (!verifiedCache.get(file.hash)) snapshotHealthy = false;
+            continue;
+          }
+          const check = await this.objectStore.verifyBlob(file.hash);
+          blobsVerified++;
+          verifiedCache.set(file.hash, check.ok);
+          if (!check.ok) {
+            snapshotHealthy = false;
+            if (check.reason === "missing") {
+              missingBlobs++;
+              issues.push({
+                severity: "error",
+                code: "MISSING_BLOB",
+                message: `Blob faltante (${file.hash.slice(0, 12)}) referenciado por #${summary.seq} (${file.path}).`,
+              });
+            } else {
+              corruptBlobs++;
+              issues.push({
+                severity: "error",
+                code: "CORRUPT_BLOB",
+                message: `Blob corrupto (${file.hash.slice(0, 12)}) referenciado por #${summary.seq} (${file.path}).`,
+              });
+            }
+          }
+        }
+
+        if (snapshotHealthy || !repair) {
+          validSnapshots.push(summary);
+        } else {
+          await rm(this.manifestPath(summary.id), { force: true }).catch(() => {});
+          repairedItems++;
+        }
+      }
+
+      // Check for orphaned blobs on disk
+      const allDiskHashes = await this.objectStore.listAllBlobHashes();
+      let orphanedBlobs = 0;
+      for (const h of allDiskHashes) {
+        if (!referencedHashes.has(h)) orphanedBlobs++;
+      }
+
+      if (orphanedBlobs > 0) {
+        issues.push({
+          severity: "warning",
+          code: "ORPHANED_BLOBS",
+          message: `${orphanedBlobs} blob(s) huérfanos en disco sin referencia en snapshots.`,
+        });
+      }
+
+      if (repair) {
+        index.snapshots = validSnapshots;
+        if (
+          index.activeSnapshotId &&
+          !index.snapshots.some((s) => s.id === index.activeSnapshotId)
+        ) {
+          index.activeSnapshotId = index.snapshots[index.snapshots.length - 1]?.id ?? null;
+        }
+        const cleaned = await this.runGarbageCollection(index);
+        repairedItems += cleaned;
+        await this.saveIndex(index);
+      }
+
+      return {
+        healthy: missingBlobs === 0 && corruptBlobs === 0 && issues.every((i) => i.severity !== "error"),
+        recoveredFromBackup: recovered,
+        snapshotsChecked: index.snapshots.length,
+        blobsVerified,
+        missingBlobs,
+        corruptBlobs,
+        orphanedBlobs,
+        repairedItems,
+        issues,
+      };
     });
   }
 
@@ -644,7 +1000,16 @@ export class SnapshotEngine {
   }
 
   private safeResolveWorkspacePath(relPosix: string): string {
-    const resolved = path.resolve(this.workspaceDir, ...relPosix.split("/"));
+    if (!relPosix || relPosix.includes("\0")) {
+      throw new Error(`Ruta inválida bloqueada por seguridad: ${relPosix}`);
+    }
+    const segments = relPosix.split("/");
+    for (const seg of segments) {
+      if (!seg || seg === "." || seg === ".." || WINDOWS_RESERVED_SEGMENT.test(seg)) {
+        throw new Error(`Segmento de ruta inseguro bloqueado: ${relPosix}`);
+      }
+    }
+    const resolved = path.resolve(this.workspaceDir, ...segments);
     const relative = path.relative(this.workspaceDir, resolved);
     if (relative.startsWith("..") || path.isAbsolute(relative)) {
       throw new Error(`Ruta fuera del workspace bloqueada por seguridad: ${relPosix}`);

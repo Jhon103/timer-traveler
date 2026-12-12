@@ -1,17 +1,22 @@
 import type { DialogSelectOption } from "@opencode/plugin/tui/context";
 import type { Definition as TuiPluginDefinition } from "@opencode/plugin/tui/plugin";
 import {
+  MAX_DISK_MB,
   MAX_FILE_SIZE_MB,
   MAX_SNAPSHOTS,
   MIN_FILE_SIZE_MB,
   MIN_SNAPSHOTS,
   SNAPSHOT_PRESETS,
+  SUPPORTS_ZSTD,
   formatBytes,
   formatClockTime,
   formatDiffBadge,
   formatRelativeTime,
   formatTriggerBadge,
   type CaptureResult,
+  type CompressionMode,
+  type DoctorReport,
+  type OptimizeResult,
   type RewindResult,
   type SnapshotDiffReport,
   type SnapshotSummary,
@@ -27,16 +32,21 @@ type TimelineChoice =
   | { readonly kind: "config" }
   | { readonly kind: "clear" };
 
-type SnapshotActionChoice = "rewind" | "diff" | "delete" | "back";
+type SnapshotActionChoice = "rewind" | "partial" | "pin" | "diff" | "delete" | "back";
 
 type ConfigChoice =
   | "maxSnapshots"
+  | "maxDiskMB"
+  | "compression"
+  | "toggleSensitive"
   | "toggleAutoCapture"
   | "toggleCaptureBeforePrompt"
   | "toggleSaveBeforeRewind"
   | "maxFileSizeMB"
   | "toggleRespectGitignore"
   | "editIgnore"
+  | "optimize"
+  | "doctor"
   | "clearAll"
   | "done";
 
@@ -426,11 +436,41 @@ const plugin: TuiPluginDefinition = {
             value: "maxSnapshots",
           },
           {
+            title: `Límite máximo en disco: ${config.maxDiskMB > 0 ? `${config.maxDiskMB} MB` : "Sin límite"}`,
+            description: "Rota automáticamente snapshots no fijados si el almacén supera este tamaño en disco",
+            footer: "Editar",
+            category: "Memoria y Retención",
+            value: "maxDiskMB",
+          },
+          {
+            title: `Compresión de snapshots: ${config.compression.toUpperCase()}`,
+            description: SUPPORTS_ZSTD
+              ? "Auto elige Zstd para texto/código y omite archivos ya comprimidos (PNG, ZIP, MP4)"
+              : "Auto elige Brotli para texto/código y omite archivos ya comprimidos (PNG, ZIP, MP4)",
+            footer: "Cambiar",
+            category: "Memoria y Retención",
+            value: "compression",
+          },
+          {
             title: `Tamaño máximo por archivo: ${config.maxFileSizeMB} MB`,
             description: "Archivos más grandes se omiten automáticamente para mantener velocidad y baja memoria",
             footer: "Editar",
             category: "Memoria y Retención",
             value: "maxFileSizeMB",
+          },
+          {
+            title: `Proteger archivos sensibles (.env, claves, credenciales): ${config.excludeSensitiveFiles ? "ACTIVO" : "DESACTIVADO"}`,
+            description: "Excluye automáticamente .env, *.pem, *.key, id_rsa y credenciales para evitar fugas",
+            footer: config.excludeSensitiveFiles ? "ON" : "OFF",
+            category: "Seguridad",
+            value: "toggleSensitive",
+          },
+          {
+            title: `Respaldo automático antes de rebobinar: ${config.saveBeforeRewind ? "ACTIVO" : "DESACTIVADO"}`,
+            description: "Guarda el estado actual antes de viajar a otro snapshot para poder volver adelante sin perder nada",
+            footer: config.saveBeforeRewind ? "ON" : "OFF",
+            category: "Seguridad",
+            value: "toggleSaveBeforeRewind",
           },
           {
             title: `Captura automática antes de cada acción: ${config.autoCapture ? "ACTIVA" : "PAUSADA"}`,
@@ -445,13 +485,6 @@ const plugin: TuiPluginDefinition = {
             footer: config.captureBeforePrompt ? "ON" : "OFF",
             category: "Automatización",
             value: "toggleCaptureBeforePrompt",
-          },
-          {
-            title: `Respaldo automático antes de rebobinar: ${config.saveBeforeRewind ? "ACTIVO" : "DESACTIVADO"}`,
-            description: "Guarda el estado actual antes de viajar a otro snapshot para poder volver adelante sin perder nada",
-            footer: config.saveBeforeRewind ? "ON" : "OFF",
-            category: "Seguridad",
-            value: "toggleSaveBeforeRewind",
           },
           {
             title: `Respetar .gitignore: ${config.respectGitignore ? "SÍ" : "NO"}`,
@@ -469,6 +502,19 @@ const plugin: TuiPluginDefinition = {
             footer: "Editar",
             category: "Filtros",
             value: "editIgnore",
+          },
+          {
+            title: "🗜 Optimizar y recomprimir almacén ahora",
+            description: `Recomprime blobs existentes al modo '${config.compression}' y limpia huérfanos`,
+            category: "Mantenimiento",
+            disabled: stats.snapshotCount === 0,
+            value: "optimize",
+          },
+          {
+            title: "🩺 Verificar integridad y seguridad (Doctor)",
+            description: "Valida firmas SHA-256 de todos los blobs, manifiestos y permisos del almacén",
+            category: "Mantenimiento",
+            value: "doctor",
           },
           {
             title: `Vaciar todos los snapshots (${stats.snapshotCount})`,
@@ -494,6 +540,93 @@ const plugin: TuiPluginDefinition = {
 
         if (choice === "maxSnapshots") {
           await pickMaxSnapshots(config.maxSnapshots);
+        } else if (choice === "maxDiskMB") {
+          const raw = await ctx.ui.dialog.prompt({
+            title: "Límite Máximo en Disco (MB)",
+            description: `Ingresa 0 para sin límite, o un valor entre 1 y ${MAX_DISK_MB} MB:`,
+            value: String(config.maxDiskMB),
+          });
+          if (raw !== undefined) {
+            const parsed = Number.parseInt(raw.trim(), 10);
+            if (Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_DISK_MB) {
+              const res = (await rpc.updateConfig({ maxDiskMB: parsed }, callOptions())) as unknown as {
+                config: TimerTravelConfig;
+                evictedCount: number;
+              };
+              ctx.ui.toast.show({
+                title: "Timer Travel",
+                message:
+                  res.config.maxDiskMB > 0
+                    ? `Límite de disco: ${res.config.maxDiskMB} MB${res.evictedCount > 0 ? ` (${res.evictedCount} rotados)` : ""}.`
+                    : "Límite de disco desactivado (sin límite).",
+                variant: "success",
+              });
+            } else {
+              ctx.ui.toast.show({
+                title: "Timer Travel",
+                message: `Valor inválido (0 a ${MAX_DISK_MB} MB).`,
+                variant: "warning",
+              });
+            }
+          }
+        } else if (choice === "compression") {
+          const mode = await ctx.ui.dialog.select<CompressionMode>({
+            title: `Modo de Compresión (actual: ${config.compression})`,
+            placeholder: "Elige el algoritmo de compresión para los blobs...",
+            options: [
+              {
+                title: "auto (Recomendado)",
+                description: SUPPORTS_ZSTD
+                  ? "Usa Zstd para código/texto y omite archivos ya comprimidos (PNG, ZIP, MP4)"
+                  : "Usa Brotli para código/texto y omite archivos ya comprimidos (PNG, ZIP, MP4)",
+                footer: config.compression === "auto" ? "ACTUAL" : undefined,
+                value: "auto",
+              },
+              {
+                title: "zstd (Máxima velocidad + gran compresión)",
+                description: SUPPORTS_ZSTD
+                  ? "Disponible nativamente en tu versión de Node.js"
+                  : "Fallback automático a Brotli en esta versión de Node.js",
+                footer: config.compression === "zstd" ? "ACTUAL" : undefined,
+                value: "zstd",
+              },
+              {
+                title: "brotli (Máximo ahorro en código fuente)",
+                description: "Excelente ratio de compresión en texto/TypeScript/JSON",
+                footer: config.compression === "brotli" ? "ACTUAL" : undefined,
+                value: "brotli",
+              },
+              {
+                title: "gzip (Estándar clásico)",
+                description: "Compatibilidad universal",
+                footer: config.compression === "gzip" ? "ACTUAL" : undefined,
+                value: "gzip",
+              },
+              {
+                title: "none (Sin compresión)",
+                description: "Máxima velocidad de escritura/lectura usando más disco",
+                footer: config.compression === "none" ? "ACTUAL" : undefined,
+                value: "none",
+              },
+            ],
+          });
+          if (mode) {
+            await rpc.updateConfig({ compression: mode }, callOptions());
+            ctx.ui.toast.show({
+              title: "Timer Travel",
+              message: `Compresión actualizada a '${mode}'. Usa 'Optimizar' para recomprimir blobs anteriores.`,
+              variant: "success",
+            });
+          }
+        } else if (choice === "toggleSensitive") {
+          await rpc.updateConfig({ excludeSensitiveFiles: !config.excludeSensitiveFiles }, callOptions());
+          ctx.ui.toast.show({
+            title: "Timer Travel",
+            message: !config.excludeSensitiveFiles
+              ? "Protección de archivos sensibles (.env/claves) ACTIVADA."
+              : "Protección de archivos sensibles DESACTIVADA.",
+            variant: "info",
+          });
         } else if (choice === "toggleAutoCapture") {
           await rpc.updateConfig({ autoCapture: !config.autoCapture }, callOptions());
           ctx.ui.toast.show({
@@ -548,9 +681,130 @@ const plugin: TuiPluginDefinition = {
               variant: "success",
             });
           }
+        } else if (choice === "optimize") {
+          try {
+            const res = (await rpc.optimize({}, callOptions())) as unknown as OptimizeResult;
+            ctx.ui.toast.show({
+              title: "Timer Travel — Optimización",
+              message: `${res.blobsRecompressed} recomprimidos, ${res.orphansRemoved} huérfanos borrados. Disco: ${formatBytes(res.bytesBefore)} -> ${formatBytes(res.bytesAfter)} (ahorro: ${formatBytes(res.bytesSaved)}).`,
+              variant: "success",
+              duration: 5000,
+            });
+          } catch (err) {
+            ctx.ui.toast.show({
+              title: "Timer Travel",
+              message: `Error al optimizar: ${formatError(err)}`,
+              variant: "error",
+            });
+          }
+        } else if (choice === "doctor") {
+          try {
+            const report = (await rpc.doctor({ repair: false }, callOptions())) as unknown as DoctorReport;
+            if (report.healthy && report.orphanedBlobs === 0) {
+              await ctx.ui.dialog.alert({
+                title: "Timer Travel Doctor — Todo Sano",
+                message: `Snapshots revisados: ${report.snapshotsChecked}\nBlobs verificados (SHA-256): ${report.blobsVerified}\nSin corrupción ni blobs huérfanos.`,
+              });
+            } else {
+              const summaryLines = [
+                `Snapshots revisados: ${report.snapshotsChecked}`,
+                `Blobs verificados: ${report.blobsVerified}`,
+                `Blobs faltantes: ${report.missingBlobs} | Corruptos: ${report.corruptBlobs} | Huérfanos: ${report.orphanedBlobs}`,
+                "",
+                ...report.issues.slice(0, 8).map((i) => `[${i.severity.toUpperCase()}] ${i.message}`),
+              ];
+              const shouldRepair = await ctx.ui.dialog.confirm({
+                title: "Timer Travel Doctor — Hallazgos",
+                message: summaryLines.join("\n") + "\n\n¿Deseas reparar y limpiar el almacén ahora?",
+                label: { confirm: "Reparar ahora", cancel: "Cerrar" },
+              });
+              if (shouldRepair) {
+                const repaired = (await rpc.doctor({ repair: true }, callOptions())) as unknown as DoctorReport;
+                ctx.ui.toast.show({
+                  title: "Timer Travel Doctor",
+                  message: `Reparación completada (${repaired.repairedItems} elemento(s) corregidos).`,
+                  variant: "success",
+                });
+              }
+            }
+          } catch (err) {
+            ctx.ui.toast.show({
+              title: "Timer Travel",
+              message: `Error ejecutando Doctor: ${formatError(err)}`,
+              variant: "error",
+            });
+          }
         } else if (choice === "clearAll") {
           await confirmAndClearAll(stats.snapshotCount);
         }
+      }
+    }
+
+    async function openPartialRestoreFlow(snapshot: SnapshotSummary): Promise<boolean> {
+      let report: SnapshotDiffReport;
+      try {
+        report = (await rpc.diff(
+          { snapshotId: snapshot.id },
+          callOptions(),
+        )) as unknown as SnapshotDiffReport;
+      } catch (err) {
+        ctx.ui.toast.show({
+          title: "Timer Travel",
+          message: `No se pudo leer diferencias: ${formatError(err)}`,
+          variant: "error",
+        });
+        return false;
+      }
+
+      if (report.files.length === 0) {
+        ctx.ui.toast.show({
+          title: "Timer Travel",
+          message: `No hay archivos distintos entre #${snapshot.seq} y la versión actual.`,
+          variant: "info",
+        });
+        return false;
+      }
+
+      const filePath = await ctx.ui.dialog.select<string>({
+        title: `Restaurar archivo específico desde #${snapshot.seq}`,
+        placeholder: "Elige el archivo que deseas restaurar sin tocar el resto...",
+        options: report.files.map((f) => ({
+          title: f.path,
+          description:
+            f.status === "added"
+              ? "Existe en actual pero no en este snapshot (se eliminaría)"
+              : f.status === "deleted"
+                ? "Falta en actual (se recrearía desde el snapshot)"
+                : "Modificado (se restauraría la versión del snapshot)",
+          footer: f.status.toUpperCase(),
+          value: f.path,
+        })),
+      });
+
+      if (!filePath) return false;
+
+      const ok = await ctx.ui.dialog.confirm({
+        title: `Restaurar solo "${filePath}"`,
+        message: `¿Restaurar únicamente "${filePath}" al estado del snapshot #${snapshot.seq}?\nEl resto de los archivos del proyecto no se tocarán.`,
+        label: { confirm: "Restaurar archivo", cancel: "Cancelar" },
+      });
+      if (!ok) return false;
+
+      try {
+        await rpc.restore({ snapshotId: snapshot.id, files: [filePath] }, callOptions());
+        ctx.ui.toast.show({
+          title: "Timer Travel",
+          message: `Archivo "${filePath}" restaurado desde #${snapshot.seq}.`,
+          variant: "success",
+        });
+        return true;
+      } catch (err) {
+        ctx.ui.toast.show({
+          title: "Timer Travel",
+          message: `No se pudo restaurar "${filePath}": ${formatError(err)}`,
+          variant: "error",
+        });
+        return false;
       }
     }
 
@@ -559,15 +813,27 @@ const plugin: TuiPluginDefinition = {
       config: TimerTravelConfig,
     ): Promise<"done" | "refresh"> {
       const action = await ctx.ui.dialog.select<SnapshotActionChoice>({
-        title: `Snapshot #${snapshot.seq} — ${snapshot.label}`,
+        title: `Snapshot #${snapshot.seq}${snapshot.pinned ? " 📌" : ""} — ${snapshot.label}`,
         placeholder: "¿Qué deseas hacer con este snapshot?",
         options: [
           {
-            title: `⏪ Rebobinar workspace a #${snapshot.seq}`,
+            title: `⏪ Rebobinar todo el workspace a #${snapshot.seq}`,
             description: config.saveBeforeRewind
               ? "Restaura los archivos a esta versión (guarda respaldo automático del estado actual)"
               : "Restaura los archivos exactamente a esta versión",
             value: "rewind",
+          },
+          {
+            title: `📄 Restaurar solo un archivo específico de #${snapshot.seq}`,
+            description: "Recupera un archivo puntual sin alterar el resto del proyecto",
+            value: "partial",
+          },
+          {
+            title: snapshot.pinned
+              ? "📌 Desfijar snapshot (permitir rotación automática)"
+              : "📌 Fijar snapshot (proteger contra eliminación por límite)",
+            description: "Los snapshots fijados nunca se borran al alcanzar maxSnapshots o maxDiskMB",
+            value: "pin",
           },
           {
             title: "🔍 Ver diferencias contra la versión actual",
@@ -590,6 +856,22 @@ const plugin: TuiPluginDefinition = {
       if (action === "rewind") {
         const didRewind = await confirmAndRewind(snapshot, config);
         return didRewind ? "done" : "refresh";
+      }
+      if (action === "partial") {
+        await openPartialRestoreFlow(snapshot);
+        return "refresh";
+      }
+      if (action === "pin") {
+        const nextPinned = !snapshot.pinned;
+        await rpc.pinSnapshot({ snapshotId: snapshot.id, pinned: nextPinned }, callOptions());
+        ctx.ui.toast.show({
+          title: "Timer Travel",
+          message: nextPinned
+            ? `Snapshot #${snapshot.seq} fijado (protegido contra rotación).`
+            : `Snapshot #${snapshot.seq} desfijado.`,
+          variant: "info",
+        });
+        return "refresh";
       }
       if (action === "diff") {
         await showSnapshotDiff(snapshot);
@@ -622,10 +904,14 @@ const plugin: TuiPluginDefinition = {
             ? `● VERSIÓN ACTUAL (sincronizada con #${status.activeSnapshotSeq})`
             : "● VERSIÓN ACTUAL (sin snapshots aún)";
 
-        const skippedNotice =
-          status.skippedLargeFiles > 0
-            ? ` • ⚠ ${status.skippedLargeFiles} archivo(s) > ${status.config.maxFileSizeMB} MB omitido(s)`
-            : "";
+        const notices: string[] = [];
+        if (status.skippedLargeFiles > 0) {
+          notices.push(`⚠ ${status.skippedLargeFiles} >${status.config.maxFileSizeMB}MB omitido(s)`);
+        }
+        if (status.skippedSensitiveFiles > 0) {
+          notices.push(`🔒 ${status.skippedSensitiveFiles} sensible(s) protegido(s)`);
+        }
+        const skippedNotice = notices.length > 0 ? ` • ${notices.join(" • ")}` : "";
 
         const liveDesc = status.config.autoCapture
           ? `Auto-captura ACTIVA • ${status.stats.snapshotCount}/${status.config.maxSnapshots} snapshots • ${formatBytes(status.stats.diskBytes)} en disco${skippedNotice} • Enter para guardar checkpoint`
@@ -650,9 +936,9 @@ const plugin: TuiPluginDefinition = {
             currentChoice = choice;
           }
           options.push({
-            title: `${isActive ? "▶ " : "  "}#${snap.seq}  ${snap.label}`,
+            title: `${isActive ? "▶ " : "  "}#${snap.seq}${snap.pinned ? " 📌" : ""}  ${snap.label}`,
             description: `[${formatTriggerBadge(snap.trigger)}] ${formatClockTime(snap.createdAt)} (${formatRelativeTime(snap.createdAt)}) • ${snap.fileCount} archivos • ${formatDiffBadge(snap.diffFromPrevious)}`,
-            footer: isActive ? "ACTIVO" : formatBytes(snap.totalBytes),
+            footer: isActive ? "ACTIVO" : snap.pinned ? "FIJADO" : formatBytes(snap.totalBytes),
             category: `Historial de Snapshots (${status.stats.snapshotCount}/${status.config.maxSnapshots})`,
             value: choice,
           });

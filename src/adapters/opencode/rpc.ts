@@ -35,6 +35,10 @@ export const TimerTravelRpc = Rpc.define({
         properties: {
           snapshotId: { type: "string" },
           skipSafetySnapshot: { type: "boolean" },
+          files: {
+            type: "array",
+            items: { type: "string" },
+          },
         },
         required: ["snapshotId"],
         additionalProperties: false,
@@ -44,6 +48,41 @@ export const TimerTravelRpc = Rpc.define({
         not_found: { type: "string" } as const,
         restore_failed: { type: "string" } as const,
       },
+    },
+    pinSnapshot: {
+      input: {
+        type: "object",
+        properties: {
+          snapshotId: { type: "string" },
+          pinned: { type: "boolean" },
+        },
+        required: ["snapshotId", "pinned"],
+        additionalProperties: false,
+      } as const,
+      output: AnyObjectSchema,
+      errors: {
+        not_found: { type: "string" } as const,
+      },
+    },
+    optimize: {
+      input: {
+        type: "object",
+        properties: {
+          compression: { type: "string" },
+        },
+        additionalProperties: false,
+      } as const,
+      output: AnyObjectSchema,
+    },
+    doctor: {
+      input: {
+        type: "object",
+        properties: {
+          repair: { type: "boolean" },
+        },
+        additionalProperties: false,
+      } as const,
+      output: AnyObjectSchema,
     },
     undo: {
       input: EmptyObjectSchema,
@@ -98,6 +137,9 @@ export const TimerTravelRpc = Rpc.define({
         type: "object",
         properties: {
           maxSnapshots: { type: "number" },
+          maxDiskMB: { type: "number" },
+          compression: { type: "string" },
+          excludeSensitiveFiles: { type: "boolean" },
           autoCapture: { type: "boolean" },
           captureBeforePrompt: { type: "boolean" },
           saveBeforeRewind: { type: "boolean" },

@@ -8,6 +8,7 @@ import {
   formatTriggerBadge,
   isMutatingTool,
   summarizeToolTarget,
+  type CompressionMode,
   type TimerTravelConfigPatch,
 } from "../../core/index.js";
 import { TimerTravelRpc } from "./rpc.js";
@@ -19,6 +20,10 @@ function parsePluginOptions(raw: unknown): TimerTravelConfigPatch {
   const obj = raw as Record<string, unknown>;
   return {
     maxSnapshots: typeof obj.maxSnapshots === "number" ? obj.maxSnapshots : undefined,
+    maxDiskMB: typeof obj.maxDiskMB === "number" ? obj.maxDiskMB : undefined,
+    compression: typeof obj.compression === "string" ? (obj.compression as CompressionMode) : undefined,
+    excludeSensitiveFiles:
+      typeof obj.excludeSensitiveFiles === "boolean" ? obj.excludeSensitiveFiles : undefined,
     autoCapture: typeof obj.autoCapture === "boolean" ? obj.autoCapture : undefined,
     captureBeforePrompt:
       typeof obj.captureBeforePrompt === "boolean" ? obj.captureBeforePrompt : undefined,
@@ -61,10 +66,15 @@ export default Plugin.define({
       },
 
       restore: async (rawInput, callCtx) => {
-        const input = rawInput as { snapshotId: string; skipSafetySnapshot?: boolean };
+        const input = rawInput as {
+          snapshotId: string;
+          skipSafetySnapshot?: boolean;
+          files?: string[];
+        };
         try {
           const result = await engine.restore(input.snapshotId, {
             skipSafetySnapshot: input.skipSafetySnapshot,
+            files: input.files,
           });
           await emitTimelineUpdate("restore", result.targetSnapshot.label);
           return result as unknown as Record<string, unknown>;
@@ -75,6 +85,34 @@ export default Plugin.define({
           }
           return callCtx.error("restore_failed", msg, msg);
         }
+      },
+
+      pinSnapshot: async (rawInput, callCtx) => {
+        const input = rawInput as { snapshotId: string; pinned: boolean };
+        try {
+          const result = await engine.pinSnapshot(input.snapshotId, input.pinned);
+          await emitTimelineUpdate("pin", result.snapshot.label);
+          return result as unknown as Record<string, unknown>;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return callCtx.error("not_found", msg, msg);
+        }
+      },
+
+      optimize: async (rawInput) => {
+        const input = (rawInput ?? {}) as { compression?: CompressionMode };
+        const result = await engine.optimize(input.compression);
+        await emitTimelineUpdate("optimize");
+        return result as unknown as Record<string, unknown>;
+      },
+
+      doctor: async (rawInput) => {
+        const input = (rawInput ?? {}) as { repair?: boolean };
+        const report = await engine.doctor({ repair: input.repair });
+        if (input.repair) {
+          await emitTimelineUpdate("doctor_repair");
+        }
+        return report as unknown as Record<string, unknown>;
       },
 
       undo: async (_rawInput, callCtx) => {

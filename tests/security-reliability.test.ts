@@ -142,16 +142,18 @@ describe("Security, Integrity & Reliability Hardening", () => {
       await writeFile(path.join(sb.workspace, "a.txt"), "a-v2\n");
       await writeFile(path.join(sb.workspace, "b.txt"), "b-v2\n");
 
-      // Corrupt/delete one object blob from #1 manually
+      // Corrupt/delete one object blob from #1 manually (regardless of codec extension)
       const manifestRaw = await readFile(
         path.join(engine.storageDir, "snapshots", `${s1.snapshot!.id}.json`),
         "utf8",
       );
       const manifest = JSON.parse(manifestRaw) as { files: Record<string, { hash: string }> };
       const bHash = manifest.files["b.txt"]!.hash;
-      await rm(path.join(engine.storageDir, "objects", bHash.slice(0, 2), `${bHash}.gz`), {
-        force: true,
-      });
+      for (const ext of ["zst", "br", "gz", "raw"]) {
+        await rm(path.join(engine.storageDir, "objects", bHash.slice(0, 2), `${bHash}.${ext}`), {
+          force: true,
+        });
+      }
 
       await assert.rejects(() => engine.restore(s1.snapshot!.id), /Restauración abortada/);
 

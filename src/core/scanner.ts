@@ -31,6 +31,26 @@ export const DEFAULT_IGNORE_NAMES = new Set<string>([
   "Thumbs.db",
 ]);
 
+const SAFE_ENV_TEMPLATE_PATTERN = /^\.env\.(example|sample|template|dist|defaults?)$/i;
+
+const SENSITIVE_BASENAME_PATTERNS: readonly RegExp[] = [
+  /^\.env(\..+)?$/i,
+  /\.(pem|key|p12|pfx|jks|keystore|kdbx)$/i,
+  /^id_(rsa|ed25519|ecdsa|dsa)(\.pub)?$/i,
+  /^\.(npmrc|pypirc|netrc|pgpass|dockercfg)$/i,
+  /^(credentials|secrets?)(\.[^.]+)?\.(json|ya?ml|toml|ini|txt)$/i,
+  /^service[-_]?account.*\.json$/i,
+];
+
+/** Returns true if a file path looks like a local secret, private key, or credential file. */
+export function isSensitiveFile(relPosix: string): boolean {
+  const base = path.posix.basename(relPosix);
+  if (SAFE_ENV_TEMPLATE_PATTERN.test(base)) {
+    return false;
+  }
+  return SENSITIVE_BASENAME_PATTERNS.some((pattern) => pattern.test(base));
+}
+
 interface IgnoreRule {
   readonly negated: boolean;
   readonly directoryOnly: boolean;
@@ -168,6 +188,7 @@ export interface ScannedWorkspace {
   readonly fileCount: number;
   readonly totalBytes: number;
   readonly skippedLargeFiles: number;
+  readonly skippedSensitiveFiles: number;
   readonly cacheHits: number;
   readonly treeHash: string;
 }
@@ -206,6 +227,7 @@ export async function scanWorkspace(
   const files: Record<string, FileEntry> = {};
   let totalBytes = 0;
   let skippedLargeFiles = 0;
+  let skippedSensitiveFiles = 0;
   let cacheHits = 0;
 
   async function walk(
@@ -258,6 +280,11 @@ export async function scanWorkspace(
       }
 
       if (!dirent.isFile()) continue;
+
+      if (config.excludeSensitiveFiles && isSensitiveFile(relPosix)) {
+        skippedSensitiveFiles++;
+        continue;
+      }
 
       let fileStat;
       try {
@@ -317,6 +344,7 @@ export async function scanWorkspace(
     fileCount: Object.keys(files).length,
     totalBytes,
     skippedLargeFiles,
+    skippedSensitiveFiles,
     cacheHits,
     treeHash: computeTreeHash(files),
   };

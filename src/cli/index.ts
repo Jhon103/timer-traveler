@@ -11,6 +11,8 @@ import {
   formatDiffBadge,
   formatRelativeTime,
   formatTriggerBadge,
+  type CompressionMode,
+  type TimerTravelConfigPatch,
 } from "../core/index.js";
 import { runHookCli } from "../adapters/hooks/runner.js";
 import {
@@ -32,10 +34,14 @@ Uso:
   timer-travel uninstall <entorno> [--project]  Desinstala de un entorno específico (o 'all')
   timer-travel list                             Muestra la versión actual y todos los snapshots
   timer-travel save [nota]                      Guarda un snapshot manual del estado actual
-  timer-travel rewind <#num | id>               Rebobina el workspace al snapshot indicado
+  timer-travel rewind <#num | id> [--files a,b] Rebobina todo el workspace o solo archivos específicos
   timer-travel undo                             Vuelve rápidamente al snapshot anterior
+  timer-travel pin <#num | id>                  Fija un snapshot para protegerlo de la rotación automática
+  timer-travel unpin <#num | id>                Quita la protección de un snapshot fijado
   timer-travel diff <#num | id>                 Muestra diferencias del snapshot vs versión actual
-  timer-travel config [--max N]                 Muestra o ajusta la configuración (límite de snapshots)
+  timer-travel optimize [--codec auto|zstd|brotli|gzip|none] Recomprime blobs y limpia huérfanos
+  timer-travel doctor [--repair]                Audita integridad SHA-256 del almacén (y repara con --repair)
+  timer-travel config [--max N] [--max-disk-mb N] [--compression M] Muestra o ajusta la configuración
   timer-travel watch [--interval ms]            Vigila cambios en segundo plano (para editores sin hooks)
   timer-travel mcp                              Inicia el servidor MCP universal (stdio)
   timer-travel hook [--event pre-tool|pre-prompt] Ejecuta el capturador de hook desde stdin
@@ -88,6 +94,11 @@ async function printTimeline(engine: SnapshotEngine): Promise<void> {
       `   ⚠ ${status.skippedLargeFiles} archivo(s) > ${status.config.maxFileSizeMB} MB omitido(s) del respaldo`,
     );
   }
+  if (status.skippedSensitiveFiles > 0) {
+    console.log(
+      `   🔒 ${status.skippedSensitiveFiles} archivo(s) sensible(s) (.env/claves) excluido(s) por seguridad`,
+    );
+  }
   console.log("");
 
   if (status.snapshots.length === 0) {
@@ -97,8 +108,9 @@ async function printTimeline(engine: SnapshotEngine): Promise<void> {
 
   for (const s of status.snapshots) {
     const marker = s.id === status.activeSnapshotId ? "▶" : " ";
+    const pinIcon = s.pinned ? "📌 " : "";
     console.log(
-      `   ${marker} #${String(s.seq).padEnd(3)} [${formatTriggerBadge(s.trigger).padEnd(6)}] ${formatClockTime(s.createdAt)} (${formatRelativeTime(s.createdAt).padEnd(11)})  ${s.label}  [${formatDiffBadge(s.diffFromPrevious)}]`,
+      `   ${marker} #${String(s.seq).padEnd(3)} [${formatTriggerBadge(s.trigger).padEnd(6)}] ${formatClockTime(s.createdAt)} (${formatRelativeTime(s.createdAt).padEnd(11)})  ${pinIcon}${s.label}  [${formatDiffBadge(s.diffFromPrevious)}]`,
     );
   }
   console.log("");
@@ -411,16 +423,69 @@ async function main(): Promise<void> {
     case "restore": {
       const ref = args[1];
       if (!ref) {
-        console.error("Error: indica el número o ID del snapshot. Ejemplo: timer-travel rewind #2");
+        console.error(
+          "Error: indica el número o ID del snapshot. Ejemplo: timer-travel rewind #2 [--files src/app.ts]",
+        );
+        process.exitCode = 1;
+        return;
+      }
+      const filesFlagIdx = args.indexOf("--files");
+      const files =
+        filesFlagIdx !== -1 && args[filesFlagIdx + 1]
+          ? args[filesFlagIdx + 1]!
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+      const id = await resolveSnapshotRef(engine, ref);
+      const res = await engine.restore(id, { files });
+      const backup = res.safetySnapshot ? ` (respaldo automático #${res.safetySnapshot.seq})` : "";
+      const prefix = res.partial ? "Restauración selectiva desde" : "Rebobinado a";
+      console.log(
+        `${prefix} #${res.targetSnapshot.seq} ("${res.targetSnapshot.label}"): ${res.restoredCount} restaurados, ${res.createdCount} recreados, ${res.deletedCount} eliminados${backup}.`,
+      );
+      return;
+    }
+
+    case "pin":
+    case "unpin": {
+      const ref = args[1];
+      if (!ref) {
+        console.error(`Error: indica el número o ID del snapshot. Ejemplo: timer-travel ${cmd} #2`);
         process.exitCode = 1;
         return;
       }
       const id = await resolveSnapshotRef(engine, ref);
-      const res = await engine.restore(id);
-      const backup = res.safetySnapshot ? ` (respaldo automático #${res.safetySnapshot.seq})` : "";
+      const pinned = cmd === "pin";
+      const res = await engine.pinSnapshot(id, pinned);
       console.log(
-        `Rebobinado a #${res.targetSnapshot.seq} ("${res.targetSnapshot.label}"): ${res.restoredCount} restaurados, ${res.createdCount} recreados, ${res.deletedCount} eliminados${backup}.`,
+        pinned
+          ? `📌 Snapshot #${res.snapshot.seq} fijado (protegido contra rotación automática).`
+          : `Snapshot #${res.snapshot.seq} desfijado.`,
       );
+      return;
+    }
+
+    case "optimize": {
+      const codecIdx = args.indexOf("--codec");
+      const codec =
+        codecIdx !== -1 && args[codecIdx + 1]
+          ? (args[codecIdx + 1] as CompressionMode)
+          : undefined;
+      const res = await engine.optimize(codec);
+      console.log(
+        `✓ Almacén optimizado (modo '${res.compression}'): ${res.blobsProcessed} blobs revisados, ${res.blobsRecompressed} recomprimidos, ${res.orphansRemoved} huérfanos borrados. Disco: ${formatBytes(res.bytesBefore)} -> ${formatBytes(res.bytesAfter)} (ahorro: ${formatBytes(res.bytesSaved)}).`,
+      );
+      return;
+    }
+
+    case "doctor": {
+      const repair = args.includes("--repair");
+      const report = await engine.doctor({ repair });
+      console.log(JSON.stringify(report, null, 2));
+      if (!report.healthy) {
+        process.exitCode = 1;
+      }
       return;
     }
 
@@ -452,13 +517,30 @@ async function main(): Promise<void> {
     }
 
     case "config": {
+      const patch: TimerTravelConfigPatch = {};
       const maxFlagIdx = args.indexOf("--max");
       if (maxFlagIdx !== -1 && args[maxFlagIdx + 1]) {
-        const val = Number.parseInt(args[maxFlagIdx + 1]!, 10);
-        const res = await engine.updateConfig({ maxSnapshots: val });
-        console.log(
-          `maxSnapshots = ${res.config.maxSnapshots}${res.evictedCount > 0 ? ` (${res.evictedCount} antiguos eliminados)` : ""}`,
+        (patch as { maxSnapshots?: number }).maxSnapshots = Number.parseInt(
+          args[maxFlagIdx + 1]!,
+          10,
         );
+      }
+      const diskFlagIdx = args.indexOf("--max-disk-mb");
+      if (diskFlagIdx !== -1 && args[diskFlagIdx + 1]) {
+        (patch as { maxDiskMB?: number }).maxDiskMB = Number.parseInt(
+          args[diskFlagIdx + 1]!,
+          10,
+        );
+      }
+      const compFlagIdx = args.indexOf("--compression");
+      if (compFlagIdx !== -1 && args[compFlagIdx + 1]) {
+        (patch as { compression?: CompressionMode }).compression = args[
+          compFlagIdx + 1
+        ] as CompressionMode;
+      }
+      if (Object.keys(patch).length > 0) {
+        const res = await engine.updateConfig(patch);
+        console.log(JSON.stringify(res, null, 2));
         return;
       }
       const status = await engine.getStatus();
