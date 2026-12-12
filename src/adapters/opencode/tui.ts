@@ -622,9 +622,14 @@ const plugin: TuiPluginDefinition = {
             ? `● VERSIÓN ACTUAL (sincronizada con #${status.activeSnapshotSeq})`
             : "● VERSIÓN ACTUAL (sin snapshots aún)";
 
+        const skippedNotice =
+          status.skippedLargeFiles > 0
+            ? ` • ⚠ ${status.skippedLargeFiles} archivo(s) > ${status.config.maxFileSizeMB} MB omitido(s)`
+            : "";
+
         const liveDesc = status.config.autoCapture
-          ? `Auto-captura ACTIVA • ${status.stats.snapshotCount}/${status.config.maxSnapshots} snapshots • ${formatBytes(status.stats.diskBytes)} en disco • Enter para guardar checkpoint`
-          : `Auto-captura PAUSADA • ${status.stats.snapshotCount}/${status.config.maxSnapshots} snapshots • Enter para guardar checkpoint`;
+          ? `Auto-captura ACTIVA • ${status.stats.snapshotCount}/${status.config.maxSnapshots} snapshots • ${formatBytes(status.stats.diskBytes)} en disco${skippedNotice} • Enter para guardar checkpoint`
+          : `Auto-captura PAUSADA • ${status.stats.snapshotCount}/${status.config.maxSnapshots} snapshots${skippedNotice} • Enter para guardar checkpoint`;
 
         const options: DialogSelectOption<TimelineChoice>[] = [
           {
@@ -809,7 +814,7 @@ const plugin: TuiPluginDefinition = {
     }
 
     ctx.keymap.layer(() => ({
-      mode: "base",
+      mode: "global",
       commands: [
         {
           id: "timer-travel.open",
@@ -819,10 +824,10 @@ const plugin: TuiPluginDefinition = {
           group: "Timer Travel",
           palette: true,
           suggested: true,
-          bind: "ctrl+x t",
+          bind: "alt+t",
           slash: {
-            name: "timer-travel",
-            aliases: ["tt", "rewind", "snapshots"],
+            name: "tt",
+            aliases: ["timer-travel", "rewind", "snapshots", "timer-traveler"],
           },
           run: () => openTimeline(),
         },
@@ -832,9 +837,10 @@ const plugin: TuiPluginDefinition = {
           description: "Crea un checkpoint instantáneo del estado actual sin tocar Git",
           group: "Timer Travel",
           palette: true,
+          bind: false,
           slash: {
             name: "snapshot",
-            aliases: ["tt-save", "checkpoint"],
+            aliases: ["timer-save", "checkpoint"],
             arguments: true,
           },
           run: (input) => {
@@ -847,10 +853,10 @@ const plugin: TuiPluginDefinition = {
           description: "Vuelve rápidamente al snapshot anterior con confirmación y respaldo",
           group: "Timer Travel",
           palette: true,
-          bind: "ctrl+x u",
+          bind: "alt+u",
           slash: {
-            name: "tt-undo",
-            aliases: ["undo-snapshot"],
+            name: "timer-undo",
+            aliases: ["tt-undo", "undo-snapshot"],
           },
           run: () => quickUndoFlow(),
         },
@@ -860,9 +866,10 @@ const plugin: TuiPluginDefinition = {
           description: "Configura cuántos snapshots guardar según tu memoria, auto-captura y filtros",
           group: "Timer Travel",
           palette: true,
+          bind: false,
           slash: {
-            name: "tt-config",
-            aliases: ["tt-settings"],
+            name: "timer-config",
+            aliases: ["tt-config", "tt-settings"],
           },
           run: () => openConfigDialog(),
         },

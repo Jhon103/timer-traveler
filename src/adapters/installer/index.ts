@@ -121,11 +121,71 @@ export function detectInstalledHarnesses(homeDir = os.homedir()): readonly Detec
   ];
 }
 
+function resolveNodeExecutable(): string {
+  // Prefer the exact Node binary path so GUI apps (Cursor, Electron, nvm setups) find it reliably
+  if (process.execPath && path.basename(process.execPath).toLowerCase().startsWith("node")) {
+    return process.execPath;
+  }
+  return "node";
+}
+
+/** Strips single-line (//), block (/* *\/) comments, and trailing commas so JSONC files parse cleanly. */
+export function stripJsonCommentsAndTrailingCommas(input: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  let i = 0;
+
+  while (i < input.length) {
+    const ch = input[i]!;
+    const next = input[i + 1];
+
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < input.length && input[i] !== "\n") i++;
+      continue;
+    }
+
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+
+  // Remove trailing commas before closing } or ]
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
 async function readJsonObject(filePath: string): Promise<Record<string, unknown>> {
   if (!existsSync(filePath)) return {};
   const raw = await readFile(filePath, "utf8");
   if (!raw.trim()) return {};
-  const parsed = JSON.parse(raw) as unknown;
+  const parsed = JSON.parse(stripJsonCommentsAndTrailingCommas(raw)) as unknown;
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return {};
   }
@@ -184,7 +244,7 @@ function removeHookEventEntries(hooksObj: Record<string, unknown>, eventNames: r
 }
 
 function buildHookCommand(hookRunnerPath: string, event: "pre-tool" | "pre-prompt"): string {
-  return `node ${JSON.stringify(hookRunnerPath)} --event ${event}`;
+  return `${JSON.stringify(resolveNodeExecutable())} ${JSON.stringify(hookRunnerPath)} --event ${event}`;
 }
 
 function escapeTomlString(value: string): string {
@@ -192,10 +252,11 @@ function escapeTomlString(value: string): string {
 }
 
 function upsertTomlMcpBlock(existingContent: string, mcpServerPath: string): string {
+  const nodeBin = resolveNodeExecutable();
   const block = [
     TOML_BEGIN,
     "[mcp_servers.timer-travel]",
-    'command = "node"',
+    `command = "${escapeTomlString(nodeBin)}"`,
     `args = ["${escapeTomlString(mcpServerPath)}"]`,
     TOML_END,
   ].join("\n");
@@ -208,9 +269,9 @@ function upsertTomlMcpBlock(existingContent: string, mcpServerPath: string): str
     return existingContent.replace(markerRegex, block);
   }
 
-  // Also strip any previous unmarked [mcp_servers.timer-travel] section if present
+  // Also strip any previous unmarked [mcp_servers.timer-travel] or [mcp_servers."timer-travel"] section
   const cleaned = existingContent.replace(
-    /\n?\[mcp_servers\.timer-travel\][\s\S]*?(?=\n\[|\s*$)/m,
+    /\n?\[mcp_servers\.(?:"timer-travel"|timer-travel)\][\s\S]*?(?=\n\[|\s*$)/m,
     "",
   );
   const sep = cleaned.trim().length > 0 ? "\n\n" : "";
@@ -223,7 +284,7 @@ function removeTomlMcpBlock(existingContent: string): string {
     "m",
   );
   let out = existingContent.replace(markerRegex, "\n");
-  out = out.replace(/\n?\[mcp_servers\.timer-travel\][\s\S]*?(?=\n\[|\s*$)/m, "");
+  out = out.replace(/\n?\[mcp_servers\.(?:"timer-travel"|timer-travel)\][\s\S]*?(?=\n\[|\s*$)/m, "");
   return out.trim().length > 0 ? `${out.trimEnd()}\n` : "";
 }
 
@@ -333,7 +394,7 @@ export async function installForHarness(
           ? (mcpCfg.mcpServers as Record<string, unknown>)
           : {};
       mcpServers["timer-travel"] = {
-        command: "node",
+        command: resolveNodeExecutable(),
         args: [ctx.mcpServerPath],
       };
       mcpCfg.mcpServers = mcpServers;
@@ -419,7 +480,7 @@ export async function installForHarness(
           ? (settings.mcpServers as Record<string, unknown>)
           : {};
       mcpServers["timer-travel"] = {
-        command: "node",
+        command: resolveNodeExecutable(),
         args: [ctx.mcpServerPath],
       };
       settings.mcpServers = mcpServers;
@@ -474,7 +535,7 @@ export async function installForHarness(
           ? (mcpDoc.mcpServers as Record<string, unknown>)
           : {};
       mcpServers["timer-travel"] = {
-        command: "node",
+        command: resolveNodeExecutable(),
         args: [ctx.mcpServerPath],
       };
       mcpDoc.mcpServers = mcpServers;

@@ -12,8 +12,10 @@ export interface FileEntry {
   readonly hash: string;
   /** Raw uncompressed byte size */
   readonly size: number;
-  /** File permission bits (e.g. 0o644, 0o755) */
+  /** File permission bits (e.g. 0o644, 0o755; normalized on Windows) */
   readonly mode: number;
+  /** Last modified timestamp in ms for fast stat-cache reuse (excluded from treeHash) */
+  readonly mtimeMs?: number;
 }
 
 export interface DiffCounts {
@@ -35,6 +37,7 @@ export interface SnapshotSummary {
   readonly treeHash: string;
   readonly fileCount: number;
   readonly totalBytes: number;
+  readonly skippedLargeFiles?: number;
   readonly diffFromPrevious: DiffCounts;
 }
 
@@ -79,6 +82,7 @@ export interface TimelineStatus {
   readonly liveDirty: boolean;
   readonly liveTreeHash: string;
   readonly liveChanges: DiffCounts;
+  readonly skippedLargeFiles: number;
   /** Ordered newest-first for timeline display */
   readonly snapshots: readonly SnapshotSummary[];
 }

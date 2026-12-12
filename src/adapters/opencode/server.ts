@@ -124,12 +124,12 @@ export default Plugin.define({
 
     async function emitTimelineUpdate(reason: string, lastSnapshotLabel?: string): Promise<void> {
       try {
-        const status = await engine.getStatus();
+        const counts = await engine.getQuickCounts();
         await rpcRegistration.events.emit("timeline.updated", {
           reason,
-          snapshotCount: status.stats.snapshotCount,
-          maxSnapshots: status.config.maxSnapshots,
-          activeSnapshotSeq: status.activeSnapshotSeq,
+          snapshotCount: counts.snapshotCount,
+          maxSnapshots: counts.maxSnapshots,
+          activeSnapshotSeq: counts.activeSnapshotSeq,
           ...(lastSnapshotLabel ? { lastSnapshotLabel } : {}),
         });
       } catch {
@@ -139,8 +139,9 @@ export default Plugin.define({
 
     // Ensure an initial baseline snapshot exists if workspace already has files
     try {
-      const status = await engine.getStatus();
-      if (status.snapshots.length === 0 && status.config.autoCapture) {
+      const counts = await engine.getQuickCounts();
+      const config = await engine.getConfig();
+      if (counts.snapshotCount === 0 && config.autoCapture) {
         const res = await engine.capture({
           label: "Estado inicial del proyecto",
           trigger: "initial",

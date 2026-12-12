@@ -128,7 +128,6 @@ function matchesIgnoreRules(
   let ignored = false;
   for (const rule of rules) {
     if (rule.directoryOnly && !isDir) {
-      // Directory-only rule still matches children inside that directory
       const candidate =
         rule.baseDir && relPosix.startsWith(rule.baseDir + "/")
           ? relPosix.slice(rule.baseDir.length + 1)
@@ -157,11 +156,19 @@ function matchesIgnoreRules(
   return ignored;
 }
 
+export function normalizeFileMode(rawMode: number): number {
+  if (process.platform === "win32") {
+    return 0o644;
+  }
+  return rawMode & 0o777;
+}
+
 export interface ScannedWorkspace {
   readonly files: Readonly<Record<string, FileEntry>>;
   readonly fileCount: number;
   readonly totalBytes: number;
   readonly skippedLargeFiles: number;
+  readonly cacheHits: number;
   readonly treeHash: string;
 }
 
@@ -176,8 +183,10 @@ export function computeTreeHash(files: Readonly<Record<string, FileEntry>>): str
 }
 
 export interface ScanOptions {
-  /** Called for each scanned file when caller wants to store blobs in the same pass */
-  readonly onFileContent?: (entry: FileEntry, content: Buffer) => Promise<void> | void;
+  /** Previous file entries used to skip re-reading unchanged files via size + mtimeMs + mode */
+  readonly statCache?: Readonly<Record<string, FileEntry>>;
+  /** Optional predicate to verify a cached hash is still backed by a blob before trusting it */
+  readonly canReuseCachedHash?: (hash: string) => boolean;
 }
 
 export async function scanWorkspace(
@@ -192,11 +201,18 @@ export async function scanWorkspace(
     if (compiled) customRules.push(compiled);
   }
 
+  const statCache = options?.statCache;
+  const canReuse = options?.canReuseCachedHash;
   const files: Record<string, FileEntry> = {};
   let totalBytes = 0;
   let skippedLargeFiles = 0;
+  let cacheHits = 0;
 
-  async function walk(absDir: string, relDirPosix: string, parentRules: readonly IgnoreRule[]): Promise<void> {
+  async function walk(
+    absDir: string,
+    relDirPosix: string,
+    parentRules: readonly IgnoreRule[],
+  ): Promise<void> {
     let activeRules = parentRules;
 
     if (config.respectGitignore) {
@@ -256,6 +272,24 @@ export async function scanWorkspace(
         continue;
       }
 
+      const mode = normalizeFileMode(fileStat.mode);
+      const mtimeMs = Math.trunc(fileStat.mtimeMs);
+      const cached = statCache?.[relPosix];
+
+      if (
+        cached &&
+        cached.size === fileStat.size &&
+        cached.mode === mode &&
+        cached.mtimeMs !== undefined &&
+        cached.mtimeMs === mtimeMs &&
+        (!canReuse || canReuse(cached.hash))
+      ) {
+        files[relPosix] = cached;
+        totalBytes += cached.size;
+        cacheHits++;
+        continue;
+      }
+
       let content: Buffer;
       try {
         content = await readFile(absPath);
@@ -264,19 +298,15 @@ export async function scanWorkspace(
       }
 
       const fileHash = createHash("sha256").update(content).digest("hex");
-      const mode = fileStat.mode & 0o777;
       const entry: FileEntry = {
         path: relPosix,
         hash: fileHash,
         size: content.length,
         mode,
+        mtimeMs,
       };
       files[relPosix] = entry;
       totalBytes += content.length;
-
-      if (options?.onFileContent) {
-        await options.onFileContent(entry, content);
-      }
     }
   }
 
@@ -287,6 +317,7 @@ export async function scanWorkspace(
     fileCount: Object.keys(files).length,
     totalBytes,
     skippedLargeFiles,
+    cacheHits,
     treeHash: computeTreeHash(files),
   };
 }
