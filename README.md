@@ -57,10 +57,10 @@ Al iniciar OpenCode con el plugin activo, aparecen comandos instantáneos en `/`
 
 | Comando | Alias | Atajo | Acción |
 | --- | --- | --- | --- |
-| `/timer-travel` | `/tt`, `/rewind`, `/snapshots` | `Alt+T` | Abre el **Timeline interactivo** con la versión actual y los snapshots |
-| `/snapshot [nota]` | `/tt-save`, `/checkpoint` | | Crea un checkpoint manual del estado actual |
-| `/tt-undo` | `/undo-snapshot` | `Alt+U` | Rebobina rápidamente al snapshot anterior (con confirmación) |
-| `/tt-config` | `/tt-settings` | | Abre el asistente interactivo de configuración |
+| `/tt` | `/timer-travel`, `/rewind`, `/snapshots` | `Alt+T` | Abre el **Timeline interactivo** con la versión actual y los snapshots |
+| `/snapshot [nota]` | `/timer-save`, `/checkpoint` | | Crea un checkpoint manual del estado actual |
+| `/timer-undo` | `/tt-undo`, `/undo-snapshot` | `Alt+U` | Rebobina rápidamente al snapshot anterior (con confirmación) |
+| `/timer-config` | `/tt-config`, `/tt-settings` | | Abre el asistente interactivo de configuración |
 
 Dentro del Timeline (`/timer-travel`): `Enter` abre opciones del snapshot, `Ctrl+D` muestra el diff contra el estado actual, `Ctrl+N` crea un snapshot manual, `Ctrl+G` abre la configuración y `Ctrl+X` elimina el snapshot seleccionado.
 
@@ -130,11 +130,12 @@ timer-travel/
 └── src/
     ├── core/                          # Motor único agnóstico al entorno (cero deps externas)
     │   ├── config.ts                  # Configuración persistente y perfiles
-    │   ├── diff.ts                    # Comparador de árboles y vista previa de diffs
+    │   ├── diff.ts                    # Comparador de árboles y diff LCS por hunks
     │   ├── engine.ts                  # SnapshotEngine (captura, rebobinado seguro, GC)
     │   ├── format.ts                  # Formateadores de tiempo, tamaños y badges
+    │   ├── lock.ts                    # Bloqueo atómico entre procesos con recuperación de stale locks
     │   ├── object-store.ts            # Almacén deduplicado SHA-256 + gzip
-    │   ├── scanner.ts                 # Escáner rápido con soporte de .gitignore
+    │   ├── scanner.ts                 # Escáner rápido con caché stat y soporte de .gitignore
     │   ├── tools.ts                   # Clasificador universal de herramientas modificadoras
     │   └── types.ts                   # Tipos públicos
     ├── adapters/

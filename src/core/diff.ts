@@ -46,11 +46,69 @@ export function compareFileTrees(
   };
 }
 
-function buildLinePreview(beforeText: string, afterText: string, maxLines = 18): string {
+interface DiffOp {
+  readonly kind: "equal" | "delete" | "insert";
+  readonly line: string;
+  readonly oldLine: number;
+  readonly newLine: number;
+}
+
+function computeLcsOps(
+  a: readonly string[],
+  b: readonly string[],
+  baseOldLine: number,
+  baseNewLine: number,
+): DiffOp[] {
+  const m = a.length;
+  const n = b.length;
+  const width = n + 1;
+  const dp = new Int32Array((m + 1) * width);
+
+  for (let i = m - 1; i >= 0; i--) {
+    const row = i * width;
+    const nextRow = (i + 1) * width;
+    for (let j = n - 1; j >= 0; j--) {
+      if (a[i] === b[j]) {
+        dp[row + j] = dp[nextRow + j + 1]! + 1;
+      } else {
+        const down = dp[nextRow + j]!;
+        const right = dp[row + j + 1]!;
+        dp[row + j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  const ops: DiffOp[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      ops.push({ kind: "equal", line: a[i]!, oldLine: baseOldLine + i, newLine: baseNewLine + j });
+      i++;
+      j++;
+    } else if (dp[(i + 1) * width + j]! >= dp[i * width + (j + 1)]!) {
+      ops.push({ kind: "delete", line: a[i]!, oldLine: baseOldLine + i, newLine: baseNewLine + j });
+      i++;
+    } else {
+      ops.push({ kind: "insert", line: b[j]!, oldLine: baseOldLine + i, newLine: baseNewLine + j });
+      j++;
+    }
+  }
+  while (i < m) {
+    ops.push({ kind: "delete", line: a[i]!, oldLine: baseOldLine + i, newLine: baseNewLine + j });
+    i++;
+  }
+  while (j < n) {
+    ops.push({ kind: "insert", line: b[j]!, oldLine: baseOldLine + i, newLine: baseNewLine + j });
+    j++;
+  }
+  return ops;
+}
+
+function buildLinePreview(beforeText: string, afterText: string, maxLines = 24): string {
   const beforeLines = beforeText.split(/\r?\n/);
   const afterLines = afterText.split(/\r?\n/);
 
-  // Find common prefix and suffix for a fast, readable hunk summary
   let start = 0;
   while (
     start < beforeLines.length &&
@@ -71,30 +129,79 @@ function buildLinePreview(beforeText: string, afterText: string, maxLines = 18):
     afterEnd--;
   }
 
+  const midBefore = beforeLines.slice(start, beforeEnd + 1);
+  const midAfter = afterLines.slice(start, afterEnd + 1);
+
+  // Use true hunk-based LCS diff for normal-sized deltas so scattered edits stay crisp and accurate
+  if (midBefore.length * midAfter.length <= 250_000) {
+    const ops = computeLcsOps(midBefore, midAfter, start + 1, start + 1);
+    const context = 1;
+    const changedIndices: number[] = [];
+    for (let idx = 0; idx < ops.length; idx++) {
+      if (ops[idx]!.kind !== "equal") changedIndices.push(idx);
+    }
+
+    if (changedIndices.length === 0) return "";
+
+    // Group changed indices into hunks separated by more than 2 * context equal lines
+    const hunks: Array<{ start: number; end: number }> = [];
+    for (const idx of changedIndices) {
+      const hStart = Math.max(0, idx - context);
+      const hEnd = Math.min(ops.length - 1, idx + context);
+      const prev = hunks[hunks.length - 1];
+      if (prev && hStart <= prev.end + 1) {
+        prev.end = Math.max(prev.end, hEnd);
+      } else {
+        hunks.push({ start: hStart, end: hEnd });
+      }
+    }
+
+    const out: string[] = [];
+    let emittedOps = 0;
+    let totalHunkOps = 0;
+    for (const h of hunks) totalHunkOps += h.end - h.start + 1;
+
+    for (const hunk of hunks) {
+      if (out.length >= maxLines) break;
+      const firstOp = ops[hunk.start]!;
+      out.push(`  @@ linea ${firstOp.oldLine} @@`);
+      for (let k = hunk.start; k <= hunk.end; k++) {
+        if (out.length >= maxLines) break;
+        const op = ops[k]!;
+        const prefix = op.kind === "delete" ? "- " : op.kind === "insert" ? "+ " : "  ";
+        out.push(`${prefix}${op.line}`);
+        emittedOps++;
+      }
+    }
+
+    const remaining = Math.max(0, totalHunkOps - emittedOps);
+    if (remaining > 0) {
+      out.push(`  ... (+${remaining} lineas mas)`);
+    }
+    return out.join("\n");
+  }
+
+  // Fallback for very large diffs
   const out: string[] = [];
   if (start > 0) {
     out.push(`  @@ linea ${start + 1} @@`);
     out.push(`  ${beforeLines[start - 1]}`);
   }
-
-  const removedSlice = beforeLines.slice(start, beforeEnd + 1);
-  const addedSlice = afterLines.slice(start, afterEnd + 1);
-
-  for (const line of removedSlice) {
+  for (const line of midBefore) {
     if (out.length >= maxLines) break;
     out.push(`- ${line}`);
   }
-  for (const line of addedSlice) {
+  for (const line of midAfter) {
     if (out.length >= maxLines) break;
     out.push(`+ ${line}`);
   }
-
-  const remaining =
-    Math.max(0, removedSlice.length + addedSlice.length - (out.length - (start > 0 ? 2 : 0)));
+  const remaining = Math.max(
+    0,
+    midBefore.length + midAfter.length - (out.length - (start > 0 ? 2 : 0)),
+  );
   if (remaining > 0) {
     out.push(`  ... (+${remaining} lineas mas)`);
   }
-
   return out.join("\n");
 }
 

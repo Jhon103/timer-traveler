@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readdir, readFile, rm, rmdir, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   atomicWriteJson,
@@ -11,6 +11,7 @@ import {
   saveProjectConfig,
 } from "./config.js";
 import { buildDetailedDiff, compareFileTrees } from "./diff.js";
+import { withFileLock } from "./lock.js";
 import { ObjectStore } from "./object-store.js";
 import { scanWorkspace } from "./scanner.js";
 import type {
@@ -45,6 +46,12 @@ export interface SnapshotEngineOptions {
   readonly initialConfig?: TimerTravelConfigPatch;
 }
 
+export interface QuickTimelineCounts {
+  readonly snapshotCount: number;
+  readonly maxSnapshots: number;
+  readonly activeSnapshotSeq: number | null;
+}
+
 const EMPTY_DIFF: DiffCounts = {
   added: 0,
   modified: 0,
@@ -57,6 +64,7 @@ export class SnapshotEngine {
   readonly workspaceDir: string;
   readonly storageDir: string;
   private readonly indexPath: string;
+  private readonly lockPath: string;
   private readonly snapshotsDir: string;
   private readonly objectStore: ObjectStore;
   private readonly initialConfig?: TimerTravelConfigPatch;
@@ -66,11 +74,13 @@ export class SnapshotEngine {
     this.workspaceDir = canonicalizeWorkspaceDir(options.workspaceDir);
     this.storageDir = resolveProjectStorageDir(this.workspaceDir, options.storageRoot);
     this.indexPath = path.join(this.storageDir, "index.json");
+    this.lockPath = path.join(this.storageDir, ".lock");
     this.snapshotsDir = path.join(this.storageDir, "snapshots");
     this.objectStore = new ObjectStore(this.storageDir);
     this.initialConfig = options.initialConfig;
   }
 
+  /** Serializes both in-process concurrent calls and cross-process access via an atomic disk lock. */
   private async withLock<T>(task: () => Promise<T>): Promise<T> {
     let release!: () => void;
     const next = new Promise<void>((resolve) => {
@@ -80,7 +90,7 @@ export class SnapshotEngine {
     this.lockChain = prev.then(() => next);
     await prev;
     try {
-      return await task();
+      return await withFileLock(this.lockPath, task);
     } finally {
       release();
     }
@@ -132,6 +142,19 @@ export class SnapshotEngine {
     await atomicWriteJson(this.manifestPath(manifest.id), manifest);
   }
 
+  private async persistMissingBlobs(files: Readonly<Record<string, FileEntry>>): Promise<void> {
+    const written = new Set<string>();
+    for (const entry of Object.values(files)) {
+      if (written.has(entry.hash) || this.objectStore.hasBlob(entry.hash)) {
+        continue;
+      }
+      const absPath = this.safeResolveWorkspacePath(entry.path);
+      const content = await readFile(absPath);
+      await this.objectStore.putBlob(content, entry.hash);
+      written.add(entry.hash);
+    }
+  }
+
   private async runGarbageCollection(index: ProjectIndex): Promise<void> {
     const referenced = new Set<string>();
     for (const summary of index.snapshots) {
@@ -147,16 +170,24 @@ export class SnapshotEngine {
   private async enforceRetention(
     index: ProjectIndex,
     maxSnapshots: number,
+    protectedIds?: ReadonlySet<string>,
   ): Promise<number> {
     let evicted = 0;
     while (index.snapshots.length > maxSnapshots) {
-      const oldest = index.snapshots.shift();
-      if (!oldest) break;
+      // Evict the oldest snapshot that is not protected (e.g. active rewind target)
+      let evictIdx = index.snapshots.findIndex(
+        (s) => !(protectedIds && protectedIds.has(s.id)),
+      );
+      if (evictIdx === -1) {
+        evictIdx = 0;
+      }
+      const [removed] = index.snapshots.splice(evictIdx, 1);
+      if (!removed) break;
       evicted++;
-      if (index.activeSnapshotId === oldest.id) {
+      if (index.activeSnapshotId === removed.id) {
         index.activeSnapshotId = index.snapshots[0]?.id ?? null;
       }
-      await rm(this.manifestPath(oldest.id), { force: true }).catch(() => {});
+      await rm(this.manifestPath(removed.id), { force: true }).catch(() => {});
     }
     if (evicted > 0) {
       await this.runGarbageCollection(index);
@@ -166,6 +197,23 @@ export class SnapshotEngine {
 
   async getConfig(): Promise<TimerTravelConfig> {
     return loadProjectConfig(this.storageDir, this.initialConfig);
+  }
+
+  /** Fast metadata-only lookup (reads index.json + config.json without scanning workspace files). */
+  async getQuickCounts(): Promise<QuickTimelineCounts> {
+    const [config, index] = await Promise.all([
+      loadProjectConfig(this.storageDir, this.initialConfig),
+      this.loadIndex(),
+    ]);
+    const active =
+      index.snapshots.find((s) => s.id === index.activeSnapshotId) ??
+      index.snapshots[index.snapshots.length - 1] ??
+      null;
+    return {
+      snapshotCount: index.snapshots.length,
+      maxSnapshots: config.maxSnapshots,
+      activeSnapshotSeq: active?.seq ?? null,
+    };
   }
 
   async updateConfig(patch: TimerTravelConfigPatch): Promise<{
@@ -178,7 +226,8 @@ export class SnapshotEngine {
       await saveProjectConfig(this.storageDir, updated);
 
       const index = await this.loadIndex();
-      const evictedCount = await this.enforceRetention(index, updated.maxSnapshots);
+      const protectedIds = index.activeSnapshotId ? new Set([index.activeSnapshotId]) : undefined;
+      const evictedCount = await this.enforceRetention(index, updated.maxSnapshots, protectedIds);
       if (evictedCount > 0) {
         await this.saveIndex(index);
       }
@@ -201,14 +250,9 @@ export class SnapshotEngine {
       const latest = index.snapshots[index.snapshots.length - 1] ?? null;
       const latestManifest = latest ? await this.loadManifest(latest.id) : null;
 
-      // Collect pending blobs during scan; only persist if not skipped
-      const pendingBlobs = new Map<string, Buffer>();
       const scanned = await scanWorkspace(this.workspaceDir, config, {
-        onFileContent: (entry, content) => {
-          if (!this.objectStore.hasBlob(entry.hash) && !pendingBlobs.has(entry.hash)) {
-            pendingBlobs.set(entry.hash, content);
-          }
-        },
+        statCache: latestManifest?.files,
+        canReuseCachedHash: (hash) => this.objectStore.hasBlob(hash),
       });
 
       if (!options.force && latest && latest.treeHash === scanned.treeHash) {
@@ -220,10 +264,8 @@ export class SnapshotEngine {
         };
       }
 
-      // Persist only newly seen blobs
-      for (const [hash, content] of pendingBlobs) {
-        await this.objectStore.putBlob(content, hash);
-      }
+      // Persist missing blobs one by one to keep memory footprint flat even on large repos
+      await this.persistMissingBlobs(scanned.files);
 
       const diffFromPrevious = latestManifest
         ? compareFileTrees(latestManifest.files, scanned.files)
@@ -250,6 +292,7 @@ export class SnapshotEngine {
         treeHash: scanned.treeHash,
         fileCount: scanned.fileCount,
         totalBytes: scanned.totalBytes,
+        ...(scanned.skippedLargeFiles > 0 ? { skippedLargeFiles: scanned.skippedLargeFiles } : {}),
         diffFromPrevious,
       };
 
@@ -262,7 +305,11 @@ export class SnapshotEngine {
       index.snapshots.push(summary);
       index.activeSnapshotId = id;
 
-      const evictedCount = await this.enforceRetention(index, config.maxSnapshots);
+      const evictedCount = await this.enforceRetention(
+        index,
+        config.maxSnapshots,
+        new Set([id]),
+      );
       await this.saveIndex(index);
 
       return {
@@ -277,7 +324,6 @@ export class SnapshotEngine {
     return this.withLock(async () => {
       const config = await loadProjectConfig(this.storageDir, this.initialConfig);
       const index = await this.loadIndex();
-      const scanned = await scanWorkspace(this.workspaceDir, config);
 
       const activeSummary =
         index.snapshots.find((s) => s.id === index.activeSnapshotId) ??
@@ -285,6 +331,11 @@ export class SnapshotEngine {
         null;
 
       const activeManifest = activeSummary ? await this.loadManifest(activeSummary.id) : null;
+      const scanned = await scanWorkspace(this.workspaceDir, config, {
+        statCache: activeManifest?.files,
+        canReuseCachedHash: (hash) => this.objectStore.hasBlob(hash),
+      });
+
       const liveChanges = activeManifest
         ? compareFileTrees(activeManifest.files, scanned.files)
         : EMPTY_DIFF;
@@ -313,164 +364,205 @@ export class SnapshotEngine {
         liveDirty,
         liveTreeHash: scanned.treeHash,
         liveChanges,
+        skippedLargeFiles: scanned.skippedLargeFiles,
         snapshots: [...index.snapshots].reverse(),
       };
     });
+  }
+
+  private async restoreUnlocked(
+    index: ProjectIndex,
+    config: TimerTravelConfig,
+    snapshotId: string,
+    options?: RewindOptions,
+  ): Promise<RewindResult> {
+    const targetSummary = index.snapshots.find((s) => s.id === snapshotId);
+    if (!targetSummary) {
+      throw new Error(`Snapshot no encontrado: ${snapshotId}`);
+    }
+    const targetManifest = await this.loadManifest(snapshotId);
+    if (!targetManifest) {
+      throw new Error(`El manifiesto del snapshot #${targetSummary.seq} no está disponible.`);
+    }
+
+    const latest = index.snapshots[index.snapshots.length - 1] ?? null;
+    const latestManifest = latest ? await this.loadManifest(latest.id) : null;
+
+    const live = await scanWorkspace(this.workspaceDir, config, {
+      statCache: latestManifest?.files,
+      canReuseCachedHash: (hash) => this.objectStore.hasBlob(hash),
+    });
+
+    // Pre-flight integrity & symlink safety check BEFORE modifying any workspace files
+    for (const [relPath, targetEntry] of Object.entries(targetManifest.files)) {
+      const absPath = this.safeResolveWorkspacePath(relPath);
+      await this.assertNoSymlinkEscape(absPath);
+
+      const liveEntry = live.files[relPath];
+      if (!liveEntry || liveEntry.hash !== targetEntry.hash) {
+        if (!this.objectStore.hasBlob(targetEntry.hash)) {
+          throw new Error(
+            `Restauración abortada: falta el blob de contenido para "${relPath}" en el snapshot #${targetSummary.seq}. Ningún archivo fue modificado.`,
+          );
+        }
+      }
+    }
+
+    for (const relPath of Object.keys(live.files)) {
+      if (targetManifest.files[relPath]) continue;
+      const absPath = this.safeResolveWorkspacePath(relPath);
+      await this.assertNoSymlinkEscape(absPath);
+    }
+
+    // Optional automatic safety snapshot before rewinding
+    let safetySnapshot: SnapshotSummary | null = null;
+    const alreadySavedInTimeline = index.snapshots.some((s) => s.treeHash === live.treeHash);
+
+    if (
+      config.saveBeforeRewind &&
+      !options?.skipSafetySnapshot &&
+      live.treeHash !== targetManifest.treeHash &&
+      !alreadySavedInTimeline
+    ) {
+      await this.persistMissingBlobs(live.files);
+      const diffFromPrevious = latestManifest
+        ? compareFileTrees(latestManifest.files, live.files)
+        : EMPTY_DIFF;
+      const seq = index.nextSeq++;
+      const safetyId = `snap_${String(seq).padStart(4, "0")}_${randomUUID().slice(0, 8)}`;
+      safetySnapshot = {
+        id: safetyId,
+        seq,
+        label: `Respaldo automático antes de volver a #${targetSummary.seq}`,
+        trigger: "auto-rewind-safety",
+        action: "rewind",
+        createdAt: Date.now(),
+        treeHash: live.treeHash,
+        fileCount: live.fileCount,
+        totalBytes: live.totalBytes,
+        ...(live.skippedLargeFiles > 0 ? { skippedLargeFiles: live.skippedLargeFiles } : {}),
+        diffFromPrevious,
+      };
+      await this.saveManifest({ ...safetySnapshot, files: live.files });
+      index.snapshots.push(safetySnapshot);
+    }
+
+    const changedFiles: RewindFileAction[] = [];
+    let restoredCount = 0;
+    let createdCount = 0;
+    let deletedCount = 0;
+    let unchangedCount = 0;
+
+    // 1. Restore/create every file from the target snapshot
+    for (const [relPath, targetEntry] of Object.entries(targetManifest.files)) {
+      const liveEntry = live.files[relPath];
+      if (liveEntry && liveEntry.hash === targetEntry.hash) {
+        if (process.platform !== "win32" && liveEntry.mode !== targetEntry.mode) {
+          const absPath = this.safeResolveWorkspacePath(relPath);
+          await chmod(absPath, targetEntry.mode).catch(() => {});
+          restoredCount++;
+          changedFiles.push({ path: relPath, action: "restored" });
+        } else {
+          unchangedCount++;
+        }
+        continue;
+      }
+
+      const absPath = this.safeResolveWorkspacePath(relPath);
+      const content = await this.objectStore.getBlob(targetEntry.hash);
+      await mkdir(path.dirname(absPath), { recursive: true });
+      await writeFile(absPath, content);
+      if (process.platform !== "win32") {
+        await chmod(absPath, targetEntry.mode).catch(() => {});
+      }
+
+      if (liveEntry) {
+        restoredCount++;
+        changedFiles.push({ path: relPath, action: "restored" });
+      } else {
+        createdCount++;
+        changedFiles.push({ path: relPath, action: "created" });
+      }
+    }
+
+    // 2. Delete non-ignored live files that did not exist in the target snapshot
+    const dirsToPrune = new Set<string>();
+    for (const relPath of Object.keys(live.files)) {
+      if (targetManifest.files[relPath]) continue;
+      const absPath = this.safeResolveWorkspacePath(relPath);
+      await rm(absPath, { force: true });
+      deletedCount++;
+      changedFiles.push({ path: relPath, action: "deleted" });
+      dirsToPrune.add(path.dirname(absPath));
+    }
+
+    // 3. Remove empty directories created by deleted files (never touching workspace root)
+    const sortedDirs = Array.from(dirsToPrune).sort((a, b) => b.length - a.length);
+    for (const dir of sortedDirs) {
+      await this.pruneEmptyDirsUpward(dir);
+    }
+
+    index.activeSnapshotId = targetSummary.id;
+    // Protect both the restored snapshot and the freshly created safety backup from immediate eviction
+    const protectedIds = new Set<string>([targetSummary.id]);
+    if (safetySnapshot) protectedIds.add(safetySnapshot.id);
+    await this.enforceRetention(index, config.maxSnapshots, protectedIds);
+    await this.saveIndex(index);
+
+    changedFiles.sort((a, b) => a.path.localeCompare(b.path));
+
+    return {
+      targetSnapshot: targetSummary,
+      safetySnapshot,
+      restoredCount,
+      createdCount,
+      deletedCount,
+      unchangedCount,
+      changedFiles,
+    };
   }
 
   async restore(snapshotId: string, options?: RewindOptions): Promise<RewindResult> {
     return this.withLock(async () => {
       const config = await loadProjectConfig(this.storageDir, this.initialConfig);
       const index = await this.loadIndex();
-
-      const targetSummary = index.snapshots.find((s) => s.id === snapshotId);
-      if (!targetSummary) {
-        throw new Error(`Snapshot no encontrado: ${snapshotId}`);
-      }
-      const targetManifest = await this.loadManifest(snapshotId);
-      if (!targetManifest) {
-        throw new Error(`El manifiesto del snapshot #${targetSummary.seq} no está disponible.`);
-      }
-
-      // Scan current live workspace to detect differences and optionally save a safety backup
-      const pendingBlobs = new Map<string, Buffer>();
-      const live = await scanWorkspace(this.workspaceDir, config, {
-        onFileContent: (entry, content) => {
-          if (!this.objectStore.hasBlob(entry.hash) && !pendingBlobs.has(entry.hash)) {
-            pendingBlobs.set(entry.hash, content);
-          }
-        },
-      });
-
-      let safetySnapshot: SnapshotSummary | null = null;
-      const latest = index.snapshots[index.snapshots.length - 1] ?? null;
-      const alreadySavedInTimeline = index.snapshots.some((s) => s.treeHash === live.treeHash);
-
-      if (
-        config.saveBeforeRewind &&
-        !options?.skipSafetySnapshot &&
-        live.treeHash !== targetManifest.treeHash &&
-        !alreadySavedInTimeline
-      ) {
-        for (const [hash, content] of pendingBlobs) {
-          await this.objectStore.putBlob(content, hash);
-        }
-        const latestManifest = latest ? await this.loadManifest(latest.id) : null;
-        const diffFromPrevious = latestManifest
-          ? compareFileTrees(latestManifest.files, live.files)
-          : EMPTY_DIFF;
-        const seq = index.nextSeq++;
-        const safetyId = `snap_${String(seq).padStart(4, "0")}_${randomUUID().slice(0, 8)}`;
-        safetySnapshot = {
-          id: safetyId,
-          seq,
-          label: `Respaldo automático antes de volver a #${targetSummary.seq}`,
-          trigger: "auto-rewind-safety",
-          action: "rewind",
-          createdAt: Date.now(),
-          treeHash: live.treeHash,
-          fileCount: live.fileCount,
-          totalBytes: live.totalBytes,
-          diffFromPrevious,
-        };
-        await this.saveManifest({ ...safetySnapshot, files: live.files });
-        index.snapshots.push(safetySnapshot);
-      }
-
-      const changedFiles: RewindFileAction[] = [];
-      let restoredCount = 0;
-      let createdCount = 0;
-      let deletedCount = 0;
-      let unchangedCount = 0;
-
-      // 1. Restore/create every file from the target snapshot
-      for (const [relPath, targetEntry] of Object.entries(targetManifest.files)) {
-        const liveEntry = live.files[relPath];
-        if (liveEntry && liveEntry.hash === targetEntry.hash) {
-          if (liveEntry.mode !== targetEntry.mode) {
-            const absPath = this.safeResolveWorkspacePath(relPath);
-            await chmod(absPath, targetEntry.mode).catch(() => {});
-            restoredCount++;
-            changedFiles.push({ path: relPath, action: "restored" });
-          } else {
-            unchangedCount++;
-          }
-          continue;
-        }
-
-        const absPath = this.safeResolveWorkspacePath(relPath);
-        const content = await this.objectStore.getBlob(targetEntry.hash);
-        await mkdir(path.dirname(absPath), { recursive: true });
-        await writeFile(absPath, content);
-        await chmod(absPath, targetEntry.mode).catch(() => {});
-
-        if (liveEntry) {
-          restoredCount++;
-          changedFiles.push({ path: relPath, action: "restored" });
-        } else {
-          createdCount++;
-          changedFiles.push({ path: relPath, action: "created" });
-        }
-      }
-
-      // 2. Delete non-ignored live files that did not exist in the target snapshot
-      const dirsToPrune = new Set<string>();
-      for (const relPath of Object.keys(live.files)) {
-        if (targetManifest.files[relPath]) continue;
-        const absPath = this.safeResolveWorkspacePath(relPath);
-        await rm(absPath, { force: true });
-        deletedCount++;
-        changedFiles.push({ path: relPath, action: "deleted" });
-        dirsToPrune.add(path.dirname(absPath));
-      }
-
-      // 3. Remove empty directories created by deleted files (never touching workspace root)
-      const sortedDirs = Array.from(dirsToPrune).sort((a, b) => b.length - a.length);
-      for (const dir of sortedDirs) {
-        await this.pruneEmptyDirsUpward(dir);
-      }
-
-      index.activeSnapshotId = targetSummary.id;
-      await this.enforceRetention(index, config.maxSnapshots);
-      await this.saveIndex(index);
-
-      changedFiles.sort((a, b) => a.path.localeCompare(b.path));
-
-      return {
-        targetSnapshot: targetSummary,
-        safetySnapshot,
-        restoredCount,
-        createdCount,
-        deletedCount,
-        unchangedCount,
-        changedFiles,
-      };
+      return this.restoreUnlocked(index, config, snapshotId, options);
     });
   }
 
   async undo(): Promise<RewindResult> {
-    const status = await this.getStatus();
-    if (status.snapshots.length === 0) {
-      throw new Error("Todavía no hay snapshots guardados para rebobinar.");
-    }
+    return this.withLock(async () => {
+      const config = await loadProjectConfig(this.storageDir, this.initialConfig);
+      const index = await this.loadIndex();
+      if (index.snapshots.length === 0) {
+        throw new Error("Todavía no hay snapshots guardados para rebobinar.");
+      }
 
-    // status.snapshots is newest-first
-    const activeIdx = status.activeSnapshotId
-      ? status.snapshots.findIndex((s) => s.id === status.activeSnapshotId)
-      : 0;
+      // index.snapshots is oldest-first
+      const activeIdx = index.activeSnapshotId
+        ? index.snapshots.findIndex((s) => s.id === index.activeSnapshotId)
+        : index.snapshots.length - 1;
+      const effectiveActiveIdx = activeIdx >= 0 ? activeIdx : index.snapshots.length - 1;
+      const activeSummary = index.snapshots[effectiveActiveIdx]!;
+      const activeManifest = await this.loadManifest(activeSummary.id);
 
-    // If live workspace has unsaved edits relative to the active snapshot, restore the active snapshot first
-    if (status.liveDirty && activeIdx >= 0 && status.snapshots[activeIdx]) {
-      return this.restore(status.snapshots[activeIdx]!.id);
-    }
+      const live = await scanWorkspace(this.workspaceDir, config, {
+        statCache: activeManifest?.files,
+        canReuseCachedHash: (hash) => this.objectStore.hasBlob(hash),
+      });
 
-    // Otherwise step back to the immediately older snapshot
-    const prevIdx = activeIdx >= 0 ? activeIdx + 1 : 1;
-    const previous = status.snapshots[prevIdx];
-    if (!previous) {
-      throw new Error("Ya estás en el snapshot más antiguo disponible.");
-    }
-    return this.restore(previous.id);
+      // If live workspace has unsaved edits relative to the active snapshot, restore the active snapshot first
+      if (activeSummary.treeHash !== live.treeHash) {
+        return this.restoreUnlocked(index, config, activeSummary.id);
+      }
+
+      // Otherwise step back to the immediately older snapshot
+      const previous = index.snapshots[effectiveActiveIdx - 1];
+      if (!previous) {
+        throw new Error("Ya estás en el snapshot más antiguo disponible.");
+      }
+      return this.restoreUnlocked(index, config, previous.id);
+    });
   }
 
   async diffAgainstLive(snapshotId: string): Promise<SnapshotDiffReport> {
@@ -486,7 +578,10 @@ export class SnapshotEngine {
         throw new Error(`Manifiesto no encontrado para #${summary.seq}`);
       }
 
-      const live = await scanWorkspace(this.workspaceDir, config);
+      const live = await scanWorkspace(this.workspaceDir, config, {
+        statCache: manifest.files,
+        canReuseCachedHash: (hash) => this.objectStore.hasBlob(hash),
+      });
       const counts = compareFileTrees(manifest.files, live.files, 20);
       const files = await buildDetailedDiff(
         manifest.files,
@@ -555,6 +650,28 @@ export class SnapshotEngine {
       throw new Error(`Ruta fuera del workspace bloqueada por seguridad: ${relPosix}`);
     }
     return resolved;
+  }
+
+  /** Rejects restoring into or deleting through a symlink inside the workspace. */
+  private async assertNoSymlinkEscape(absPath: string): Promise<void> {
+    const relative = path.relative(this.workspaceDir, absPath);
+    const segments = relative.split(path.sep).filter(Boolean);
+    let current = this.workspaceDir;
+    for (const seg of segments) {
+      current = path.join(current, seg);
+      try {
+        const info = await lstat(current);
+        if (info.isSymbolicLink()) {
+          throw new Error(
+            `Restauración bloqueada por seguridad: "${path.relative(this.workspaceDir, current)}" es un enlace simbólico.`,
+          );
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") return;
+        throw err;
+      }
+    }
   }
 
   private async pruneEmptyDirsUpward(startDir: string): Promise<void> {
