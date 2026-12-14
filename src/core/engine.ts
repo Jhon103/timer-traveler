@@ -284,6 +284,13 @@ export class SnapshotEngine {
       }
 
       const absPath = this.safeResolveWorkspacePath(entry.path);
+      try {
+        await this.assertNoSymlinkEscape(absPath);
+      } catch {
+        delete files[relPath];
+        mutated = true;
+        continue;
+      }
       const readRes = await readRegularFileSafe(absPath, maxBytes, true);
       if (readRes.kind !== "ok" || !readRes.content) {
         // File disappeared, became non-regular/symlink, or exceeded maxBytes since scan
@@ -323,7 +330,10 @@ export class SnapshotEngine {
       const batch = index.snapshots.slice(i, i + batchSize);
       const manifests = await Promise.all(batch.map((s) => this.loadManifest(s.id).catch(() => null)));
       for (const manifest of manifests) {
-        if (!manifest) continue;
+        if (!manifest) {
+          // Fail-safe: never delete blobs if any live snapshot manifest could not be loaded
+          return;
+        }
         for (const key of Object.keys(manifest.files)) {
           const file = manifest.files[key];
           if (file) referenced.add(file.hash);
@@ -403,7 +413,10 @@ export class SnapshotEngine {
       const batch = index.snapshots.slice(start, i + 1);
       const manifests = await Promise.all(batch.map((s) => this.loadManifest(s.id).catch(() => null)));
       for (const manifest of manifests) {
-        if (!manifest) continue;
+        if (!manifest) {
+          // Fail-safe: abort blob deletion if any live snapshot manifest cannot be read
+          return;
+        }
         for (const key of Object.keys(manifest.files)) {
           const entry = manifest.files[key];
           if (entry) candidateHashes.delete(entry.hash);
@@ -978,6 +991,7 @@ export class SnapshotEngine {
       async (entry: FileEntry) => {
         try {
           const absPath = this.safeResolveWorkspacePath(entry.path);
+          await this.assertNoSymlinkEscape(absPath);
           const res = await readRegularFileSafe(absPath, maxBytes, true);
           return res.kind === "ok" && res.content ? res.content : null;
         } catch {
