@@ -16,6 +16,12 @@ export interface FileEntry {
   readonly mode: number;
   /** Last modified timestamp in ms for fast stat-cache reuse (excluded from treeHash) */
   readonly mtimeMs?: number;
+  /** High-resolution nanosecond mtime string for racy-edit protection (excluded from treeHash) */
+  readonly mtimeNs?: string;
+  /** High-resolution nanosecond ctime string for metadata/replace detection (excluded from treeHash) */
+  readonly ctimeNs?: string;
+  /** Inode identifier string for atomic-replace detection (excluded from treeHash) */
+  readonly ino?: string;
 }
 
 export interface DiffCounts {
@@ -63,6 +69,8 @@ export interface TimerTravelConfig {
 }
 
 export type TimerTravelConfigPatch = Partial<TimerTravelConfig>;
+
+export type ProjectConfig = TimerTravelConfig;
 
 export interface StorageStats {
   readonly snapshotCount: number;

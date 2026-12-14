@@ -1,16 +1,22 @@
-import { mkdir, open, readFile, rm, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { lstat, mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
+import { SnapshotEngineError } from "./errors.js";
 
 interface LockPayload {
   readonly pid: number;
+  readonly token: string;
   readonly createdAt: number;
+  readonly updatedAt: number;
 }
 
 export interface FileLockOptions {
   /** Max time to wait to acquire the lock in milliseconds (default 15000) */
   readonly timeoutMs?: number;
-  /** Consider a lock stale if older than this duration in milliseconds (default 30000) */
+  /** Consider a lock stale if lease is older than this duration in milliseconds (default 30000) */
   readonly staleMs?: number;
+  /** Heartbeat renewal interval in milliseconds (defaults to staleMs / 3, clamped to 250..5000ms) */
+  readonly heartbeatMs?: number;
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -25,30 +31,112 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-async function isLockStale(lockPath: string, staleMs: number): Promise<boolean> {
+async function readLockPayload(lockPath: string): Promise<Partial<LockPayload> | null> {
   try {
     const raw = await readFile(lockPath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<LockPayload>;
-    if (typeof parsed.createdAt === "number" && Date.now() - parsed.createdAt > staleMs) {
-      return true;
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Partial<LockPayload>;
     }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function isLockStale(lockPath: string, staleMs: number): Promise<boolean> {
+  let info;
+  try {
+    info = await lstat(lockPath);
+  } catch {
+    // If lock already vanished or cannot be stat'd, do not attempt stale unlink
+    return false;
+  }
+  // Never treat directories or symlinks as reclaimable lockfiles
+  if (!info.isFile()) {
+    return false;
+  }
+
+  const parsed = await readLockPayload(lockPath);
+  if (parsed) {
     if (typeof parsed.pid === "number" && !isProcessAlive(parsed.pid)) {
       return true;
     }
-    return false;
-  } catch {
-    // Fallback to file mtime if JSON is empty/partial
-    try {
-      const info = await stat(lockPath);
-      return Date.now() - info.mtimeMs > staleMs;
-    } catch {
+    const lastHeartbeat =
+      typeof parsed.updatedAt === "number"
+        ? parsed.updatedAt
+        : typeof parsed.createdAt === "number"
+          ? parsed.createdAt
+          : undefined;
+    if (lastHeartbeat !== undefined && Date.now() - lastHeartbeat > staleMs) {
       return true;
     }
+    if (typeof parsed.pid === "number" || lastHeartbeat !== undefined) {
+      return false;
+    }
   }
+
+  // Fallback to file mtime if JSON is empty/partial/corrupt
+  return Date.now() - info.mtimeMs > staleMs;
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Atomically breaks a verified stale lock using a short-lived reclaim guard so
+ * two concurrent waiters cannot delete a third waiter's newly acquired lock.
+ */
+async function tryReclaimStaleLock(lockPath: string, staleMs: number): Promise<boolean> {
+  const reclaimPath = `${lockPath}.reclaim`;
+  const reclaimStaleMs = Math.min(5_000, Math.max(500, staleMs));
+
+  let reclaimAcquired = false;
+  try {
+    const handle = await open(reclaimPath, "wx", 0o600);
+    await handle.close();
+    reclaimAcquired = true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "EEXIST") {
+      try {
+        const info = await stat(reclaimPath);
+        if (Date.now() - info.mtimeMs > reclaimStaleMs) {
+          await rm(reclaimPath, { force: true }).catch(() => {});
+        }
+      } catch {
+        // Reclaim file already removed
+      }
+    }
+    return false;
+  }
+
+  try {
+    // Re-verify staleness now that we exclusively hold the reclaim guard
+    if (!(await isLockStale(lockPath, staleMs))) {
+      return false;
+    }
+    const staleMovedPath = `${lockPath}.stale.${randomUUID()}`;
+    try {
+      await rename(lockPath, staleMovedPath);
+      await rm(staleMovedPath, { force: true }).catch(() => {});
+      return true;
+    } catch {
+      return false;
+    }
+  } finally {
+    if (reclaimAcquired) {
+      await rm(reclaimPath, { force: true }).catch(() => {});
+    }
+  }
+}
+
+async function releaseOwnedLock(lockPath: string, token: string): Promise<void> {
+  const current = await readLockPayload(lockPath);
+  if (current && current.token === token) {
+    await rm(lockPath, { force: true }).catch(() => {});
+  }
 }
 
 export async function withFileLock<T>(
@@ -58,22 +146,35 @@ export async function withFileLock<T>(
 ): Promise<T> {
   const timeoutMs = options?.timeoutMs ?? 15_000;
   const staleMs = options?.staleMs ?? 30_000;
+  const heartbeatMs =
+    options?.heartbeatMs ?? Math.max(250, Math.min(5_000, Math.floor(staleMs / 3)));
   const deadline = Date.now() + timeoutMs;
 
-  await mkdir(path.dirname(lockPath), { recursive: true });
+  await mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
 
+  const token = randomUUID();
   let acquired = false;
   let attempt = 0;
 
   while (!acquired) {
+    const now = Date.now();
     try {
       const handle = await open(lockPath, "wx", 0o600);
       try {
-        const payload: LockPayload = { pid: process.pid, createdAt: Date.now() };
+        const payload: LockPayload = {
+          pid: process.pid,
+          token,
+          createdAt: now,
+          updatedAt: now,
+        };
         await handle.writeFile(JSON.stringify(payload), "utf8");
-      } finally {
-        await handle.close();
+      } catch (writeErr) {
+        await handle.close().catch(() => {});
+        // Clean up the 0-byte/partial lock file we exclusively created
+        await rm(lockPath, { force: true }).catch(() => {});
+        throw writeErr;
       }
+      await handle.close();
       acquired = true;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
@@ -82,12 +183,18 @@ export async function withFileLock<T>(
       }
 
       if (await isLockStale(lockPath, staleMs)) {
-        await rm(lockPath, { force: true }).catch(() => {});
-        continue;
+        const reclaimed = await tryReclaimStaleLock(lockPath, staleMs);
+        if (reclaimed) {
+          // Immediately attempt re-acquisition, but still enforce deadline if repeated races occur
+          if (Date.now() < deadline) {
+            continue;
+          }
+        }
       }
 
       if (Date.now() >= deadline) {
-        throw new Error(
+        throw new SnapshotEngineError(
+          "LOCK_TIMEOUT",
           `Tiempo de espera agotado intentando adquirir el bloqueo de almacenamiento (${lockPath}).`,
         );
       }
@@ -98,9 +205,51 @@ export async function withFileLock<T>(
     }
   }
 
+  let released = false;
+  let pendingHeartbeat: Promise<void> = Promise.resolve();
+  const createdAt = Date.now();
+
+  const renewLease = async (): Promise<void> => {
+    if (released) return;
+    const current = await readLockPayload(lockPath);
+    if (released || !current || current.token !== token) return;
+
+    const tmpPath = `${lockPath}.hb.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      const handle = await open(tmpPath, "wx", 0o600);
+      try {
+        const payload: LockPayload = {
+          pid: process.pid,
+          token,
+          createdAt,
+          updatedAt: Date.now(),
+        };
+        await handle.writeFile(JSON.stringify(payload), "utf8");
+      } finally {
+        await handle.close();
+      }
+      if (!released) {
+        await rename(tmpPath, lockPath);
+      } else {
+        await rm(tmpPath, { force: true }).catch(() => {});
+      }
+    } catch {
+      await rm(tmpPath, { force: true }).catch(() => {});
+    }
+  };
+
+  const heartbeatTimer = setInterval(() => {
+    if (released) return;
+    pendingHeartbeat = pendingHeartbeat.then(() => renewLease()).catch(() => {});
+  }, heartbeatMs);
+  heartbeatTimer.unref();
+
   try {
     return await task();
   } finally {
-    await rm(lockPath, { force: true }).catch(() => {});
+    released = true;
+    clearInterval(heartbeatTimer);
+    await pendingHeartbeat.catch(() => {});
+    await releaseOwnedLock(lockPath, token);
   }
 }

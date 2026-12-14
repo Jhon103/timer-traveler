@@ -1,11 +1,35 @@
 import type { DiffCounts, FileDiffDetail, FileEntry } from "./types.js";
 
+const MAX_TEXT_DIFF_BYTES = 2 * 1024 * 1024;
+const MAX_SINGLE_SIDE_PREVIEW_BYTES = 64 * 1024;
+const MAX_LCS_SIDE_LINES = 2_000;
+const MAX_LCS_CELLS = 250_000;
+const MAX_PREVIEW_LINE_CHARS = 240;
+const MAX_PREVIEW_TOTAL_CHARS = 8_192;
+
 export function isBinaryBuffer(buf: Buffer): boolean {
   const limit = Math.min(buf.length, 8192);
   for (let i = 0; i < limit; i++) {
     if (buf[i] === 0) return true;
   }
   return false;
+}
+
+function getOwnEntry(
+  map: Readonly<Record<string, FileEntry>>,
+  key: string,
+): FileEntry | undefined {
+  return Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
+function truncateLine(line: string, maxChars = MAX_PREVIEW_LINE_CHARS): string {
+  if (line.length <= maxChars) return line;
+  return `${line.slice(0, maxChars)}... (+${line.length - maxChars} chars)`;
+}
+
+function capPreview(preview: string): string {
+  if (preview.length <= MAX_PREVIEW_TOTAL_CHARS) return preview;
+  return `${preview.slice(0, MAX_PREVIEW_TOTAL_CHARS)}\n  ... (vista previa truncada)`;
 }
 
 export function compareFileTrees(
@@ -16,26 +40,30 @@ export function compareFileTrees(
   let added = 0;
   let modified = 0;
   let deleted = 0;
-  const sampleFiles: string[] = [];
+  const changed: Array<{ readonly path: string; readonly prefix: "+" | "-" | "~" }> = [];
 
-  const allPaths = Array.from(
-    new Set([...Object.keys(baseFiles), ...Object.keys(targetFiles)]),
-  ).sort();
-
-  for (const relPath of allPaths) {
-    const before = baseFiles[relPath];
-    const after = targetFiles[relPath];
-    if (!before && after) {
+  for (const relPath of Object.keys(targetFiles)) {
+    const after = getOwnEntry(targetFiles, relPath);
+    if (!after) continue;
+    const before = getOwnEntry(baseFiles, relPath);
+    if (!before) {
       added++;
-      if (sampleFiles.length < maxSamples) sampleFiles.push(`+${relPath}`);
-    } else if (before && !after) {
-      deleted++;
-      if (sampleFiles.length < maxSamples) sampleFiles.push(`-${relPath}`);
-    } else if (before && after && (before.hash !== after.hash || before.mode !== after.mode)) {
+      changed.push({ path: relPath, prefix: "+" });
+    } else if (before.hash !== after.hash || before.mode !== after.mode) {
       modified++;
-      if (sampleFiles.length < maxSamples) sampleFiles.push(`~${relPath}`);
+      changed.push({ path: relPath, prefix: "~" });
     }
   }
+
+  for (const relPath of Object.keys(baseFiles)) {
+    if (!Object.hasOwn(targetFiles, relPath)) {
+      deleted++;
+      changed.push({ path: relPath, prefix: "-" });
+    }
+  }
+
+  changed.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const sampleFiles = changed.slice(0, maxSamples).map((item) => `${item.prefix}${item.path}`);
 
   return {
     added,
@@ -132,8 +160,18 @@ function buildLinePreview(beforeText: string, afterText: string, maxLines = 24):
   const midBefore = beforeLines.slice(start, beforeEnd + 1);
   const midAfter = afterLines.slice(start, afterEnd + 1);
 
-  // Use true hunk-based LCS diff for normal-sized deltas so scattered edits stay crisp and accurate
-  if (midBefore.length * midAfter.length <= 250_000) {
+  if (midBefore.length === 0 && midAfter.length === 0) {
+    return "(solo cambios de fin de linea CRLF/LF)";
+  }
+
+  // Use true hunk-based LCS diff only when both sides are non-empty and within bounded complexity
+  if (
+    midBefore.length > 0 &&
+    midAfter.length > 0 &&
+    midBefore.length <= MAX_LCS_SIDE_LINES &&
+    midAfter.length <= MAX_LCS_SIDE_LINES &&
+    midBefore.length * midAfter.length <= MAX_LCS_CELLS
+  ) {
     const ops = computeLcsOps(midBefore, midAfter, start + 1, start + 1);
     const context = 1;
     const changedIndices: number[] = [];
@@ -141,9 +179,8 @@ function buildLinePreview(beforeText: string, afterText: string, maxLines = 24):
       if (ops[idx]!.kind !== "equal") changedIndices.push(idx);
     }
 
-    if (changedIndices.length === 0) return "";
+    if (changedIndices.length === 0) return "(solo cambios de fin de linea CRLF/LF)";
 
-    // Group changed indices into hunks separated by more than 2 * context equal lines
     const hunks: Array<{ start: number; end: number }> = [];
     for (const idx of changedIndices) {
       const hStart = Math.max(0, idx - context);
@@ -169,7 +206,7 @@ function buildLinePreview(beforeText: string, afterText: string, maxLines = 24):
         if (out.length >= maxLines) break;
         const op = ops[k]!;
         const prefix = op.kind === "delete" ? "- " : op.kind === "insert" ? "+ " : "  ";
-        out.push(`${prefix}${op.line}`);
+        out.push(`${prefix}${truncateLine(op.line)}`);
         emittedOps++;
       }
     }
@@ -178,31 +215,42 @@ function buildLinePreview(beforeText: string, afterText: string, maxLines = 24):
     if (remaining > 0) {
       out.push(`  ... (+${remaining} lineas mas)`);
     }
-    return out.join("\n");
+    return capPreview(out.join("\n"));
   }
 
-  // Fallback for very large diffs
+  // Fallback for one-sided or very large diffs (O(maxLines), zero DP matrix allocation)
   const out: string[] = [];
+  let headerLines = 0;
   if (start > 0) {
     out.push(`  @@ linea ${start + 1} @@`);
-    out.push(`  ${beforeLines[start - 1]}`);
+    out.push(`  ${truncateLine(beforeLines[start - 1]!)}`);
+    headerLines = 2;
   }
-  for (const line of midBefore) {
-    if (out.length >= maxLines) break;
-    out.push(`- ${line}`);
+
+  const available = Math.max(2, maxLines - headerLines);
+  const bothSides = midBefore.length > 0 && midAfter.length > 0;
+  const maxDel = bothSides ? Math.min(midBefore.length, Math.ceil(available / 2)) : Math.min(midBefore.length, available);
+  const maxIns = Math.min(midAfter.length, available - maxDel);
+
+  for (let i = 0; i < maxDel; i++) {
+    out.push(`- ${truncateLine(midBefore[i]!)}`);
   }
-  for (const line of midAfter) {
-    if (out.length >= maxLines) break;
-    out.push(`+ ${line}`);
+  for (let i = 0; i < maxIns; i++) {
+    out.push(`+ ${truncateLine(midAfter[i]!)}`);
   }
-  const remaining = Math.max(
-    0,
-    midBefore.length + midAfter.length - (out.length - (start > 0 ? 2 : 0)),
-  );
+
+  const remaining = Math.max(0, midBefore.length + midAfter.length - (maxDel + maxIns));
   if (remaining > 0) {
     out.push(`  ... (+${remaining} lineas mas)`);
   }
-  return out.join("\n");
+  return capPreview(out.join("\n"));
+}
+
+function previewSingleFileBuffer(buf: Buffer, prefix: "+" | "-"): string {
+  const slice = buf.length > MAX_SINGLE_SIDE_PREVIEW_BYTES ? buf.subarray(0, MAX_SINGLE_SIDE_PREVIEW_BYTES) : buf;
+  const lines = slice.toString("utf8").split(/\r?\n/).slice(0, 12);
+  const formatted = lines.map((line) => `${prefix} ${truncateLine(line)}`).join("\n");
+  return capPreview(formatted);
 }
 
 export async function buildDetailedDiff(
@@ -212,31 +260,49 @@ export async function buildDetailedDiff(
   readTarget: (entry: FileEntry) => Promise<Buffer | null>,
   maxFiles = 40,
 ): Promise<readonly FileDiffDetail[]> {
-  const allPaths = Array.from(
-    new Set([...Object.keys(baseFiles), ...Object.keys(targetFiles)]),
-  ).sort();
+  // Collect only changed paths in O(N) instead of sorting all unchanged paths
+  const changedPaths: string[] = [];
+  for (const relPath of Object.keys(targetFiles)) {
+    const after = getOwnEntry(targetFiles, relPath);
+    if (!after) continue;
+    const before = getOwnEntry(baseFiles, relPath);
+    if (!before || before.hash !== after.hash || before.mode !== after.mode) {
+      changedPaths.push(relPath);
+    }
+  }
+  for (const relPath of Object.keys(baseFiles)) {
+    if (!Object.hasOwn(targetFiles, relPath)) {
+      changedPaths.push(relPath);
+    }
+  }
+  changedPaths.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
   const details: FileDiffDetail[] = [];
 
-  for (const relPath of allPaths) {
+  for (const relPath of changedPaths) {
     if (details.length >= maxFiles) break;
 
-    const before = baseFiles[relPath];
-    const after = targetFiles[relPath];
+    const before = getOwnEntry(baseFiles, relPath);
+    const after = getOwnEntry(targetFiles, relPath);
 
     if (!before && after) {
+      if (after.size > MAX_TEXT_DIFF_BYTES) {
+        details.push({
+          path: relPath,
+          status: "added",
+          sizeAfter: after.size,
+          isBinary: false,
+          preview: `[archivo grande: ${after.size} bytes]`,
+        });
+        continue;
+      }
       const buf = await readTarget(after);
       const isBinary = buf ? isBinaryBuffer(buf) : false;
       const preview = !buf
         ? "(contenido no disponible)"
         : isBinary
           ? `[archivo binario, ${after.size} bytes]`
-          : buf
-              .toString("utf8")
-              .split(/\r?\n/)
-              .slice(0, 12)
-              .map((line) => `+ ${line}`)
-              .join("\n");
+          : previewSingleFileBuffer(buf, "+");
 
       details.push({
         path: relPath,
@@ -246,18 +312,23 @@ export async function buildDetailedDiff(
         preview,
       });
     } else if (before && !after) {
+      if (before.size > MAX_TEXT_DIFF_BYTES) {
+        details.push({
+          path: relPath,
+          status: "deleted",
+          sizeBefore: before.size,
+          isBinary: false,
+          preview: `[archivo grande: ${before.size} bytes]`,
+        });
+        continue;
+      }
       const buf = await readBase(before);
       const isBinary = buf ? isBinaryBuffer(buf) : false;
       const preview = !buf
         ? "(contenido no disponible)"
         : isBinary
           ? `[archivo binario, ${before.size} bytes]`
-          : buf
-              .toString("utf8")
-              .split(/\r?\n/)
-              .slice(0, 12)
-              .map((line) => `- ${line}`)
-              .join("\n");
+          : previewSingleFileBuffer(buf, "-");
 
       details.push({
         path: relPath,
@@ -267,15 +338,40 @@ export async function buildDetailedDiff(
         preview,
       });
     } else if (before && after && (before.hash !== after.hash || before.mode !== after.mode)) {
+      // Permission-only change: skip reading blobs completely
+      if (before.hash === after.hash && before.mode !== after.mode) {
+        details.push({
+          path: relPath,
+          status: "modified",
+          sizeBefore: before.size,
+          sizeAfter: after.size,
+          isBinary: false,
+          preview: `permisos: 0${before.mode.toString(8)} -> 0${after.mode.toString(8)}`,
+        });
+        continue;
+      }
+
+      if (before.size > MAX_TEXT_DIFF_BYTES || after.size > MAX_TEXT_DIFF_BYTES) {
+        details.push({
+          path: relPath,
+          status: "modified",
+          sizeBefore: before.size,
+          sizeAfter: after.size,
+          isBinary: false,
+          preview: `[archivo grande: ${before.size} -> ${after.size} bytes]`,
+        });
+        continue;
+      }
+
       const [bufBefore, bufAfter] = await Promise.all([readBase(before), readTarget(after)]);
       const isBinary =
         (bufBefore ? isBinaryBuffer(bufBefore) : false) ||
         (bufAfter ? isBinaryBuffer(bufAfter) : false);
 
       let preview: string;
-      if (before.hash === after.hash && before.mode !== after.mode) {
-        preview = `permisos: 0${before.mode.toString(8)} -> 0${after.mode.toString(8)}`;
-      } else if (isBinary || !bufBefore || !bufAfter) {
+      if (!bufBefore || !bufAfter) {
+        preview = "(contenido no disponible)";
+      } else if (isBinary) {
         preview = `[archivo binario: ${before.size} -> ${after.size} bytes]`;
       } else {
         preview = buildLinePreview(bufBefore.toString("utf8"), bufAfter.toString("utf8"));
