@@ -1,14 +1,17 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { SnapshotEngineError } from "./errors.js";
 import type { TimerTravelConfig, TimerTravelConfigPatch } from "./types.js";
 
 export const MIN_SNAPSHOTS = 2;
 export const MAX_SNAPSHOTS = 500;
 export const MIN_FILE_SIZE_MB = 0.1;
 export const MAX_FILE_SIZE_MB = 200;
+export const MAX_IGNORE_PATTERNS = 100;
+export const MAX_IGNORE_PATTERN_LENGTH = 256;
 
 export const DEFAULT_CONFIG: TimerTravelConfig = {
   maxSnapshots: 20,
@@ -61,7 +64,7 @@ export function resolveStorageRoot(customRoot?: string): string {
   }
   const xdgData = process.env.XDG_DATA_HOME;
   if (xdgData) {
-    return path.join(xdgData, "timer-travel");
+    return path.resolve(xdgData, "timer-travel");
   }
   return path.join(os.homedir(), ".timer-travel");
 }
@@ -70,10 +73,17 @@ export function canonicalizeWorkspaceDir(workspaceDir: string): string {
   const resolved = path.resolve(workspaceDir);
   try {
     if (existsSync(resolved)) {
+      if (typeof realpathSync.native === "function") {
+        return realpathSync.native(resolved);
+      }
       return realpathSync(resolved);
     }
   } catch {
-    // Fall back to resolved path when realpath fails
+    try {
+      return realpathSync(resolved);
+    } catch {
+      // Fall back to resolved path when realpath fails
+    }
   }
   return resolved;
 }
@@ -95,9 +105,16 @@ export function resolveProjectStorageDir(
 }
 
 export function sanitizeConfig(
-  input: TimerTravelConfigPatch,
+  input: TimerTravelConfigPatch | null | undefined,
   base: TimerTravelConfig = DEFAULT_CONFIG,
 ): TimerTravelConfig {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return {
+      ...base,
+      ignore: [...base.ignore],
+    };
+  }
+
   const rawMax =
     typeof input.maxSnapshots === "number" && Number.isFinite(input.maxSnapshots)
       ? Math.round(input.maxSnapshots)
@@ -119,10 +136,10 @@ export function sanitizeConfig(
           input.ignore
             .filter((item): item is string => typeof item === "string")
             .map((item) => item.trim())
-            .filter(Boolean),
+            .filter((item) => item.length > 0 && item.length <= MAX_IGNORE_PATTERN_LENGTH),
         ),
-      )
-    : base.ignore;
+      ).slice(0, MAX_IGNORE_PATTERNS)
+    : [...base.ignore];
 
   return {
     maxSnapshots,
@@ -145,11 +162,75 @@ export function sanitizeConfig(
   };
 }
 
-export async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
-  await writeFile(tmpPath, JSON.stringify(data, null, 2) + "\n", "utf8");
-  await rename(tmpPath, filePath);
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function renameWithWindowsRetry(src: string, dest: string): Promise<void> {
+  const maxAttempts = process.platform === "win32" ? 6 : 1;
+  let lastError: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      await rename(src, dest);
+      return;
+    } catch (err) {
+      lastError = err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (
+        attempt + 1 < maxAttempts &&
+        (code === "EPERM" || code === "EBUSY" || code === "EACCES")
+      ) {
+        await sleep(15 * (attempt + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError;
+}
+
+export async function atomicWriteFile(
+  filePath: string,
+  data: string | Buffer,
+  options?: { readonly mode?: number },
+): Promise<void> {
+  const mode = options?.mode ?? 0o600;
+  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    const handle = await open(tmpPath, "wx", mode);
+    try {
+      if (typeof data === "string") {
+        await handle.writeFile(data, "utf8");
+      } else {
+        await handle.writeFile(data);
+      }
+      try {
+        await handle.sync();
+      } catch (syncErr) {
+        const syncCode = (syncErr as NodeJS.ErrnoException)?.code;
+        if (syncCode !== "EINVAL" && syncCode !== "ENOTSUP" && syncCode !== "EROFS") {
+          throw syncErr;
+        }
+      }
+    } finally {
+      await handle.close();
+    }
+    await renameWithWindowsRetry(tmpPath, filePath);
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+export async function atomicWriteJson(
+  filePath: string,
+  data: unknown,
+  options?: { readonly pretty?: boolean; readonly mode?: number },
+): Promise<void> {
+  const pretty = options?.pretty ?? true;
+  const serialized = pretty ? JSON.stringify(data, null, 2) + "\n" : JSON.stringify(data);
+  await atomicWriteFile(filePath, serialized, { mode: options?.mode ?? 0o600 });
 }
 
 export async function loadProjectConfig(
@@ -160,13 +241,40 @@ export async function loadProjectConfig(
     ? sanitizeConfig(initialOverrides, DEFAULT_CONFIG)
     : DEFAULT_CONFIG;
   const configPath = path.join(projectStorageDir, "config.json");
+  let raw: string;
   try {
-    const raw = await readFile(configPath, "utf8");
-    const parsed = JSON.parse(raw) as TimerTravelConfigPatch;
-    return sanitizeConfig(parsed, defaults);
-  } catch {
-    return defaults;
+    raw = await readFile(configPath, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") {
+      return defaults;
+    }
+    throw new SnapshotEngineError(
+      "IO_ERROR",
+      `No se pudo leer la configuración del proyecto (${configPath}): ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
   }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new SnapshotEngineError(
+      "CORRUPT_STORE",
+      `Archivo de configuración corrupto (${configPath}): ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new SnapshotEngineError(
+      "CORRUPT_STORE",
+      `Archivo de configuración inválido (${configPath}): se esperaba un objeto JSON.`,
+    );
+  }
+
+  return sanitizeConfig(parsed as TimerTravelConfigPatch, defaults);
 }
 
 export async function saveProjectConfig(
@@ -174,5 +282,5 @@ export async function saveProjectConfig(
   config: TimerTravelConfig,
 ): Promise<void> {
   const configPath = path.join(projectStorageDir, "config.json");
-  await atomicWriteJson(configPath, config);
+  await atomicWriteJson(configPath, config, { pretty: true, mode: 0o600 });
 }
