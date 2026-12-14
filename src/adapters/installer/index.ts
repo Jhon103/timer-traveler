@@ -394,11 +394,14 @@ function isTimerTravelPackageRef(raw: string, packageRoot?: string): boolean {
   }
 
   // Local path whose final package directory name is specifically timer-travel or timer-traveler
-  const lastSlash = normalized.lastIndexOf("/");
-  if (lastSlash >= 0) {
-    const baseName = normalized.slice(lastSlash + 1);
-    if (baseName === "timer-travel" || baseName === "timer-traveler") {
-      return true;
+  // (exclude scoped npm packages like "@other-org/timer-travel")
+  if (!normalized.startsWith("@")) {
+    const lastSlash = normalized.lastIndexOf("/");
+    if (lastSlash >= 0) {
+      const baseName = normalized.slice(lastSlash + 1);
+      if (baseName === "timer-travel" || baseName === "timer-traveler") {
+        return true;
+      }
     }
   }
 
