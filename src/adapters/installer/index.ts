@@ -1,5 +1,6 @@
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,6 +38,8 @@ export interface DetectedHarness {
 
 const TOML_BEGIN = "# >>> timer-travel >>>";
 const TOML_END = "# <<< timer-travel <<<";
+const BACKUP_SUFFIX = ".timer-travel.bak";
+const RETRYABLE_RENAME_ERRORS = new Set(["EPERM", "EBUSY", "EACCES"]);
 
 const SLASH_COMMAND_MD = `---
 description: Abrir el Timeline interactivo de Timer Travel para inspeccionar snapshots, ver diffs, rebobinar o configurar maxSnapshots
@@ -65,6 +68,8 @@ function resolvePaths(options?: InstallOptions): {
   readonly scope: "global" | "project";
   readonly hookRunnerPath: string;
   readonly mcpServerPath: string;
+  readonly opencodeServerPath: string;
+  readonly opencodeTuiPath: string;
   readonly skillSourcePath: string;
 } {
   const homeDir = path.resolve(options?.homeDir ?? os.homedir());
@@ -78,8 +83,34 @@ function resolvePaths(options?: InstallOptions): {
     scope,
     hookRunnerPath: path.join(packageRoot, "dist", "adapters", "hooks", "runner.js"),
     mcpServerPath: path.join(packageRoot, "dist", "adapters", "mcp", "server.js"),
+    opencodeServerPath: path.join(packageRoot, "dist", "adapters", "opencode", "server.js"),
+    opencodeTuiPath: path.join(packageRoot, "dist", "adapters", "opencode", "tui.js"),
     skillSourcePath: path.join(packageRoot, "skills", "timer-travel", "SKILL.md"),
   };
+}
+
+function validateBuiltArtifacts(
+  target: HarnessTarget,
+  ctx: ReturnType<typeof resolvePaths>,
+): void {
+  const required =
+    target === "opencode"
+      ? ctx.scope === "global"
+        ? [ctx.opencodeServerPath, ctx.opencodeTuiPath]
+        : [ctx.opencodeServerPath]
+      : [ctx.hookRunnerPath, ctx.mcpServerPath];
+
+  const missing = required.filter((artifactPath) => !existsSync(artifactPath));
+  if (missing.length > 0) {
+    throw new Error(
+      `No se encontraron los archivos compilados requeridos para ${target}: ${missing.join(", ")}. Ejecuta "npm run build" o reinstala el paquete antes de instalar.`,
+    );
+  }
+}
+
+function isEphemeralNpxPath(packageRoot: string): boolean {
+  const normalized = packageRoot.replaceAll("\\", "/");
+  return /(?:^|\/)_npx(?:\/|$)/i.test(normalized);
 }
 
 export function detectInstalledHarnesses(homeDir = os.homedir()): readonly DetectedHarness[] {
@@ -129,7 +160,71 @@ function resolveNodeExecutable(): string {
   return "node";
 }
 
-/** Strips single-line (//), block (/* *\/) comments, and trailing commas so JSONC files parse cleanly. */
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function renameWithRetry(src: string, dest: string, maxAttempts = 5): Promise<void> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await rename(src, dest);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (!code || !RETRYABLE_RENAME_ERRORS.has(code) || attempt === maxAttempts) {
+        throw err;
+      }
+      await sleep(25 * attempt);
+    }
+  }
+  throw lastErr;
+}
+
+async function atomicWriteRaw(filePath: string, content: string, mode = 0o600): Promise<void> {
+  const dir = path.dirname(filePath);
+  await mkdir(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`,
+  );
+  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    fh = await open(tmpPath, "wx", mode);
+    await fh.writeFile(content, "utf8");
+    await fh.sync();
+    await fh.close();
+    fh = null;
+    await renameWithRetry(tmpPath, filePath);
+  } catch (err) {
+    if (fh) {
+      await fh.close().catch(() => {});
+    }
+    await rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+async function atomicWriteText(
+  filePath: string,
+  content: string,
+  options?: { readonly createBackup?: boolean; readonly mode?: number },
+): Promise<void> {
+  const mode = options?.mode ?? 0o600;
+  if (options?.createBackup && existsSync(filePath)) {
+    const existing = await readFile(filePath, "utf8");
+    if (existing !== content) {
+      await atomicWriteRaw(`${filePath}${BACKUP_SUFFIX}`, existing, 0o600);
+    }
+  }
+  await atomicWriteRaw(filePath, content, mode);
+}
+
+/**
+ * Strips single-line (//), block (/* *\/) comments, and trailing commas strictly outside
+ * JSON string literals so JSONC files parse cleanly without corrupting string values.
+ */
 export function stripJsonCommentsAndTrailingCommas(input: string): string {
   let out = "";
   let inString = false;
@@ -169,53 +264,189 @@ export function stripJsonCommentsAndTrailingCommas(input: string): string {
     if (ch === "/" && next === "*") {
       i += 2;
       while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) i++;
-      i += 2;
+      if (i < input.length) i += 2;
       continue;
+    }
+
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < input.length) {
+        const c = input[j]!;
+        const n = input[j + 1];
+        if (c === " " || c === "\t" || c === "\r" || c === "\n") {
+          j++;
+          continue;
+        }
+        if (c === "/" && n === "/") {
+          j += 2;
+          while (j < input.length && input[j] !== "\n") j++;
+          continue;
+        }
+        if (c === "/" && n === "*") {
+          j += 2;
+          while (j < input.length && !(input[j] === "*" && input[j + 1] === "/")) j++;
+          if (j < input.length) j += 2;
+          continue;
+        }
+        break;
+      }
+      if (input[j] === "}" || input[j] === "]") {
+        i++;
+        continue;
+      }
     }
 
     out += ch;
     i++;
   }
 
-  // Remove trailing commas before closing } or ]
-  return out.replace(/,\s*([}\]])/g, "$1");
+  return out;
 }
 
 async function readJsonObject(filePath: string): Promise<Record<string, unknown>> {
   if (!existsSync(filePath)) return {};
-  const raw = await readFile(filePath, "utf8");
+  const raw = (await readFile(filePath, "utf8")).replace(/^\uFEFF/, "");
   if (!raw.trim()) return {};
-  const parsed = JSON.parse(stripJsonCommentsAndTrailingCommas(raw)) as unknown;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripJsonCommentsAndTrailingCommas(raw)) as unknown;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `El archivo de configuración "${filePath}" contiene JSON inválido y no fue modificado para evitar pérdida de datos (${detail}). Corrígelo manualmente y vuelve a intentar.`,
+    );
+  }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return {};
+    throw new Error(
+      `El archivo de configuración "${filePath}" debe contener un objeto JSON en la raíz y no fue modificado para evitar pérdida de datos.`,
+    );
   }
   return parsed as Record<string, unknown>;
 }
 
 async function writeJsonObject(filePath: string, data: Record<string, unknown>): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, JSON.stringify(data, null, 2) + "\n", "utf8");
+  await atomicWriteText(filePath, JSON.stringify(data, null, 2) + "\n", {
+    createBackup: true,
+    mode: 0o600,
+  });
 }
 
-function isTimerTravelHookEntry(entry: unknown): boolean {
-  if (!entry || typeof entry !== "object") return false;
-  const serialized = JSON.stringify(entry);
-  return (
-    serialized.includes("timer-travel") ||
-    serialized.includes("adapters/hooks/runner.js") ||
-    serialized.includes("adapters\\\\hooks\\\\runner.js")
-  );
-}
-
-function isTimerTravelPluginEntry(entry: unknown): boolean {
-  if (typeof entry === "string") {
-    return entry === "timer-travel" || entry.includes("timer-travel");
+function isTimerTravelHookCommand(command: string): boolean {
+  const normalized = command.replaceAll("\\", "/").replace(/\/+/g, "/");
+  if (/(?:^|[\s"'/])dist\/adapters\/hooks\/runner\.js(?:[\s"']|$)/i.test(normalized)) {
+    return true;
   }
-  if (entry && typeof entry === "object" && "package" in entry) {
-    const pkg = String((entry as { package: unknown }).package);
-    return pkg === "timer-travel" || pkg.includes("timer-travel");
+  if (
+    /(?:^|[\s"'/])adapters\/hooks\/runner\.js(?:[\s"']|$)/i.test(normalized) &&
+    /--event\s+(?:pre-tool|pre-prompt|auto)\b/i.test(normalized)
+  ) {
+    return true;
+  }
+  if (/(?:^|[\s"'])timer-travel(?:\.cmd|\.exe)?\s+hook\b/i.test(normalized)) {
+    return true;
   }
   return false;
+}
+
+function isTimerTravelHookItem(item: unknown): boolean {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const record = item as Record<string, unknown>;
+  if (
+    typeof record.name === "string" &&
+    (record.name === "timer-travel-pre-prompt" || record.name === "timer-travel-pre-tool")
+  ) {
+    return true;
+  }
+  if (typeof record.command === "string" && isTimerTravelHookCommand(record.command)) {
+    return true;
+  }
+  return false;
+}
+
+export function isTimerTravelHookEntry(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+  if (isTimerTravelHookItem(entry)) return true;
+  const hooks = (entry as { hooks?: unknown }).hooks;
+  if (Array.isArray(hooks) && hooks.length > 0) {
+    return hooks.every((item) => isTimerTravelHookItem(item));
+  }
+  return false;
+}
+
+function normalizePathForCompare(value: string): string {
+  const normalized = value.trim().replaceAll("\\", "/").replace(/\/+/g, "/").replace(/\/+$/, "");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function isTimerTravelPackageRef(raw: string, packageRoot?: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const normalized = trimmed.replaceAll("\\", "/").replace(/\/+/g, "/").replace(/\/+$/, "");
+
+  // Exact npm package name, optional @version, optional subpath export (e.g. timer-travel/tui)
+  if (/^timer-travel(?:@[^/]+)?(?:\/(?:server|tui|rpc|core|mcp|hooks|installer))?$/.test(normalized)) {
+    return true;
+  }
+
+  // Exact path match against the resolved packageRoot (handles arbitrary install folder names)
+  if (packageRoot && normalizePathForCompare(normalized) === normalizePathForCompare(packageRoot)) {
+    return true;
+  }
+
+  // Local path whose final package directory name is specifically timer-travel or timer-traveler
+  const lastSlash = normalized.lastIndexOf("/");
+  if (lastSlash >= 0) {
+    const baseName = normalized.slice(lastSlash + 1);
+    if (baseName === "timer-travel" || baseName === "timer-traveler") {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function isTimerTravelPluginEntry(entry: unknown, packageRoot?: string): boolean {
+  if (typeof entry === "string") {
+    return isTimerTravelPackageRef(entry, packageRoot);
+  }
+  if (entry && typeof entry === "object" && !Array.isArray(entry) && "package" in entry) {
+    const pkg = (entry as { package: unknown }).package;
+    if (typeof pkg === "string") {
+      return isTimerTravelPackageRef(pkg, packageRoot);
+    }
+  }
+  return false;
+}
+
+function filterOutTimerTravelHooks(entries: readonly unknown[]): {
+  readonly filtered: unknown[];
+  readonly removed: boolean;
+} {
+  let removed = false;
+  const filtered: unknown[] = [];
+
+  for (const item of entries) {
+    if (isTimerTravelHookItem(item)) {
+      removed = true;
+      continue;
+    }
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      const record = item as Record<string, unknown>;
+      if (Array.isArray(record.hooks)) {
+        const remainingHooks = record.hooks.filter((sub) => !isTimerTravelHookItem(sub));
+        if (remainingHooks.length !== record.hooks.length) {
+          removed = true;
+          if (remainingHooks.length > 0) {
+            filtered.push({ ...record, hooks: remainingHooks });
+          }
+          continue;
+        }
+      }
+    }
+    filtered.push(item);
+  }
+
+  return { filtered, removed };
 }
 
 function mergeHookEventList(
@@ -224,36 +455,251 @@ function mergeHookEventList(
   newEntry: Record<string, unknown>,
 ): void {
   const existing = Array.isArray(hooksObj[eventName]) ? (hooksObj[eventName] as unknown[]) : [];
-  const filtered = existing.filter((item) => !isTimerTravelHookEntry(item));
+  const { filtered } = filterOutTimerTravelHooks(existing);
   filtered.push(newEntry);
   hooksObj[eventName] = filtered;
 }
 
-function removeHookEventEntries(hooksObj: Record<string, unknown>, eventNames: readonly string[]): void {
+function removeHookEventEntries(
+  hooksObj: Record<string, unknown>,
+  eventNames: readonly string[],
+): boolean {
+  let changed = false;
   for (const eventName of eventNames) {
     if (!Array.isArray(hooksObj[eventName])) continue;
-    const filtered = (hooksObj[eventName] as unknown[]).filter(
-      (item) => !isTimerTravelHookEntry(item),
-    );
+    const { filtered, removed } = filterOutTimerTravelHooks(hooksObj[eventName] as unknown[]);
+    if (!removed) continue;
+    changed = true;
     if (filtered.length === 0) {
       delete hooksObj[eventName];
     } else {
       hooksObj[eventName] = filtered;
     }
   }
+  return changed;
 }
 
-function buildHookCommand(hookRunnerPath: string, event: "pre-tool" | "pre-prompt"): string {
-  return `${JSON.stringify(resolveNodeExecutable())} ${JSON.stringify(hookRunnerPath)} --event ${event}`;
+export function quoteShellArg(arg: string, platform: NodeJS.Platform = process.platform): string {
+  if (/[\r\n\0]/.test(arg)) {
+    throw new Error(
+      "Ruta inválida para comando de hook: contiene caracteres de control no permitidos (\\r, \\n o \\0).",
+    );
+  }
+  if (platform === "win32") {
+    if (arg.includes('"') || arg.includes("%")) {
+      throw new Error(
+        'Ruta inválida para comando de hook en Windows: contiene caracteres peligrosos (" o %).',
+      );
+    }
+    const safe = arg.replace(/(\\+)$/, "$1$1");
+    return `"${safe}"`;
+  }
+  return `'${arg.replaceAll("'", "'\\''")}'`;
 }
 
-function escapeTomlString(value: string): string {
-  return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+export function buildHookCommand(
+  hookRunnerPath: string,
+  event: "pre-tool" | "pre-prompt",
+  options?: { readonly platform?: NodeJS.Platform; readonly nodeExecutable?: string },
+): string {
+  const platform = options?.platform ?? process.platform;
+  const nodeBin = options?.nodeExecutable ?? resolveNodeExecutable();
+  return `${quoteShellArg(nodeBin, platform)} ${quoteShellArg(hookRunnerPath, platform)} --event ${event}`;
 }
 
-function upsertTomlMcpBlock(existingContent: string, mcpServerPath: string): string {
-  const nodeBin = resolveNodeExecutable();
-  const block = [
+export function escapeTomlString(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]!;
+    const code = ch.charCodeAt(0);
+    if (ch === "\\") {
+      out += "\\\\";
+    } else if (ch === '"') {
+      out += '\\"';
+    } else if (code === 0x08) {
+      out += "\\b";
+    } else if (code === 0x09) {
+      out += "\\t";
+    } else if (code === 0x0a) {
+      out += "\\n";
+    } else if (code === 0x0c) {
+      out += "\\f";
+    } else if (code === 0x0d) {
+      out += "\\r";
+    } else if (code < 0x20 || code === 0x7f) {
+      out += `\\u${code.toString(16).padStart(4, "0")}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function updateTomlMultilineState(
+  line: string,
+  currentDelim: '"""' | "'''" | null,
+): '"""' | "'''" | null {
+  let delim = currentDelim;
+  let i = 0;
+  let inSingleLineBasic = false;
+  let inSingleLineLiteral = false;
+
+  while (i < line.length) {
+    if (delim === '"""') {
+      if (line[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (line.startsWith('"""', i)) {
+        delim = null;
+        i += 3;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    if (delim === "'''") {
+      if (line.startsWith("'''", i)) {
+        delim = null;
+        i += 3;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    if (inSingleLineBasic) {
+      if (line[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (line[i] === '"') {
+        inSingleLineBasic = false;
+      }
+      i++;
+      continue;
+    }
+
+    if (inSingleLineLiteral) {
+      if (line[i] === "'") {
+        inSingleLineLiteral = false;
+      }
+      i++;
+      continue;
+    }
+
+    if (line[i] === "#") {
+      break;
+    }
+    if (line.startsWith('"""', i)) {
+      delim = '"""';
+      i += 3;
+      continue;
+    }
+    if (line.startsWith("'''", i)) {
+      delim = "'''";
+      i += 3;
+      continue;
+    }
+    if (line[i] === '"') {
+      inSingleLineBasic = true;
+      i++;
+      continue;
+    }
+    if (line[i] === "'") {
+      inSingleLineLiteral = true;
+      i++;
+      continue;
+    }
+    i++;
+  }
+
+  return delim;
+}
+
+function parseTomlTableHeader(trimmedLine: string): string | null {
+  const match = trimmedLine.match(/^\[{1,2}\s*([^\]]+?)\s*\]{1,2}\s*(?:#.*)?$/);
+  return match ? match[1]!.trim() : null;
+}
+
+function isTimerTravelTomlTable(tableName: string): boolean {
+  return /^mcp_servers\s*\.\s*(?:"timer-travel"|'timer-travel'|timer-travel)(?:\s*\.|$)/.test(
+    tableName,
+  );
+}
+
+function stripTimerTravelTomlSections(
+  lfContent: string,
+  options: { readonly stripMarkers: boolean },
+): { readonly content: string; readonly changed: boolean } {
+  const lines = lfContent.split("\n");
+  const out: string[] = [];
+  let multilineDelim: '"""' | "'''" | null = null;
+  let inMarkerBlock = false;
+  let inTimerTravelTable = false;
+  let changed = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+
+    if (multilineDelim === null && trimmed === TOML_BEGIN) {
+      inMarkerBlock = true;
+      if (options.stripMarkers) {
+        changed = true;
+        continue;
+      }
+      inTimerTravelTable = false;
+      out.push(line);
+      continue;
+    }
+
+    if (inMarkerBlock) {
+      if (multilineDelim === null && trimmed === TOML_END) {
+        inMarkerBlock = false;
+      }
+      if (options.stripMarkers) {
+        changed = true;
+        continue;
+      }
+      out.push(line);
+      continue;
+    }
+
+    if (multilineDelim === null) {
+      const tableName = parseTomlTableHeader(trimmed);
+      if (tableName !== null) {
+        if (isTimerTravelTomlTable(tableName)) {
+          inTimerTravelTable = true;
+          changed = true;
+          continue;
+        }
+        inTimerTravelTable = false;
+      }
+    }
+
+    multilineDelim = updateTomlMultilineState(line, multilineDelim);
+
+    if (inTimerTravelTable) {
+      changed = true;
+      continue;
+    }
+
+    out.push(line);
+  }
+
+  return { content: out.join("\n"), changed };
+}
+
+export function upsertTomlMcpBlock(
+  existingContent: string,
+  mcpServerPath: string,
+  nodeExecutable?: string,
+): string {
+  const eol = existingContent.includes("\r\n") ? "\r\n" : "\n";
+  const lf = existingContent.replaceAll("\r\n", "\n");
+  const nodeBin = nodeExecutable ?? resolveNodeExecutable();
+  const blockLf = [
     TOML_BEGIN,
     "[mcp_servers.timer-travel]",
     `command = "${escapeTomlString(nodeBin)}"`,
@@ -265,27 +711,42 @@ function upsertTomlMcpBlock(existingContent: string, mcpServerPath: string): str
     `${TOML_BEGIN.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\s\\S]*?${TOML_END.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`,
     "m",
   );
-  if (markerRegex.test(existingContent)) {
-    return existingContent.replace(markerRegex, block);
+
+  let nextLf: string;
+  if (markerRegex.test(lf)) {
+    const withoutExtraTables = stripTimerTravelTomlSections(lf, { stripMarkers: false }).content;
+    nextLf = withoutExtraTables.replace(markerRegex, () => blockLf);
+    if (!nextLf.endsWith("\n")) {
+      nextLf += "\n";
+    }
+  } else {
+    const cleaned = stripTimerTravelTomlSections(lf, { stripMarkers: true })
+      .content.replace(/\n{3,}/g, "\n\n")
+      .trimEnd();
+    const sep = cleaned.trim().length > 0 ? "\n\n" : "";
+    nextLf = `${cleaned}${sep}${blockLf}\n`;
   }
 
-  // Also strip any previous unmarked [mcp_servers.timer-travel] or [mcp_servers."timer-travel"] section
-  const cleaned = existingContent.replace(
-    /\n?\[mcp_servers\.(?:"timer-travel"|timer-travel)\][\s\S]*?(?=\n\[|\s*$)/m,
-    "",
-  );
-  const sep = cleaned.trim().length > 0 ? "\n\n" : "";
-  return `${cleaned.trimEnd()}${sep}${block}\n`;
+  return eol === "\r\n" ? nextLf.replaceAll("\n", "\r\n") : nextLf;
 }
 
-function removeTomlMcpBlock(existingContent: string): string {
-  const markerRegex = new RegExp(
-    `\\n*${TOML_BEGIN.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\s\\S]*?${TOML_END.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\n*`,
-    "m",
-  );
-  let out = existingContent.replace(markerRegex, "\n");
-  out = out.replace(/\n?\[mcp_servers\.(?:"timer-travel"|timer-travel)\][\s\S]*?(?=\n\[|\s*$)/m, "");
-  return out.trim().length > 0 ? `${out.trimEnd()}\n` : "";
+export function removeTomlMcpBlock(existingContent: string): string {
+  const eol = existingContent.includes("\r\n") ? "\r\n" : "\n";
+  const lf = existingContent.replaceAll("\r\n", "\n");
+  const { content, changed } = stripTimerTravelTomlSections(lf, { stripMarkers: true });
+  if (!changed) {
+    return existingContent;
+  }
+
+  const normalized = content
+    .replace(/^\n+/, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trimEnd();
+  if (!normalized) {
+    return "";
+  }
+  const resultLf = `${normalized}\n`;
+  return eol === "\r\n" ? resultLf.replaceAll("\n", "\r\n") : resultLf;
 }
 
 async function readSkillContent(skillSourcePath: string): Promise<string> {
@@ -300,8 +761,16 @@ export async function installForHarness(
   options?: InstallOptions,
 ): Promise<InstallResult> {
   const ctx = resolvePaths(options);
+  validateBuiltArtifacts(target, ctx);
+
   const modifiedFiles: string[] = [];
   const notes: string[] = [];
+
+  if (isEphemeralNpxPath(ctx.packageRoot)) {
+    notes.push(
+      `Aviso: timer-travel se instaló desde una caché temporal de npx (${ctx.packageRoot}). Si se limpia esa caché, los hooks y el servidor MCP dejarán de funcionar; se recomienda instalar globalmente con "npm i -g timer-travel".`,
+    );
+  }
 
   switch (target) {
     case "opencode": {
@@ -309,11 +778,12 @@ export async function installForHarness(
         ctx.scope === "project"
           ? path.join(ctx.projectDir, "opencode.json")
           : path.join(ctx.homeDir, ".config", "opencode", "opencode.json");
-      const cliConfigPath = path.join(ctx.homeDir, ".config", "opencode", "cli.json");
 
       const serverCfg = await readJsonObject(serverConfigPath);
       const serverPlugins = Array.isArray(serverCfg.plugins)
-        ? (serverCfg.plugins as unknown[]).filter((p) => !isTimerTravelPluginEntry(p))
+        ? (serverCfg.plugins as unknown[]).filter(
+            (p) => !isTimerTravelPluginEntry(p, ctx.packageRoot),
+          )
         : [];
       serverPlugins.push({
         package: ctx.packageRoot,
@@ -326,19 +796,27 @@ export async function installForHarness(
       await writeJsonObject(serverConfigPath, serverCfg);
       modifiedFiles.push(serverConfigPath);
 
-      const cliCfg = await readJsonObject(cliConfigPath);
-      if (!cliCfg.$schema) {
-        cliCfg.$schema = "https://opencode.ai/v2/cli.json";
+      if (ctx.scope === "global") {
+        const cliConfigPath = path.join(ctx.homeDir, ".config", "opencode", "cli.json");
+        const cliCfg = await readJsonObject(cliConfigPath);
+        if (!cliCfg.$schema) {
+          cliCfg.$schema = "https://opencode.ai/v2/cli.json";
+        }
+        const cliPlugins = Array.isArray(cliCfg.plugins)
+          ? (cliCfg.plugins as unknown[]).filter(
+              (p) => !isTimerTravelPluginEntry(p, ctx.packageRoot),
+            )
+          : [];
+        cliPlugins.push(ctx.packageRoot);
+        cliCfg.plugins = cliPlugins;
+        await writeJsonObject(cliConfigPath, cliCfg);
+        modifiedFiles.push(cliConfigPath);
+        notes.push("Reinicia OpenCode y usa /timer-travel, /tt o Alt+T.");
+      } else {
+        notes.push(
+          "Modo --project: solo se configuró opencode.json en el proyecto; ~/.config/opencode/cli.json global no fue modificado. Si también deseas la TUI global (/tt, Alt+T), ejecuta la instalación global.",
+        );
       }
-      const cliPlugins = Array.isArray(cliCfg.plugins)
-        ? (cliCfg.plugins as unknown[]).filter((p) => !isTimerTravelPluginEntry(p))
-        : [];
-      cliPlugins.push(ctx.packageRoot);
-      cliCfg.plugins = cliPlugins;
-      await writeJsonObject(cliConfigPath, cliCfg);
-      modifiedFiles.push(cliConfigPath);
-
-      notes.push("Reinicia OpenCode y usa /timer-travel, /tt o Alt+T.");
       break;
     }
 
@@ -402,8 +880,10 @@ export async function installForHarness(
       modifiedFiles.push(mcpConfigPath);
 
       // 3. Slash command /timer-travel
-      await mkdir(path.dirname(commandPath), { recursive: true });
-      await writeFile(commandPath, SLASH_COMMAND_MD, "utf8");
+      await atomicWriteText(commandPath, SLASH_COMMAND_MD, {
+        createBackup: false,
+        mode: 0o644,
+      });
       modifiedFiles.push(commandPath);
 
       notes.push("Reinicia Claude Code y usa /timer-travel o las herramientas MCP timer_travel_*.");
@@ -448,17 +928,21 @@ export async function installForHarness(
       modifiedFiles.push(hooksPath);
 
       // 2. MCP server block in config.toml
-      await mkdir(path.dirname(configTomlPath), { recursive: true });
       const existingToml = existsSync(configTomlPath)
         ? await readFile(configTomlPath, "utf8")
         : "";
       const nextToml = upsertTomlMcpBlock(existingToml, ctx.mcpServerPath);
-      await writeFile(configTomlPath, nextToml, "utf8");
+      await atomicWriteText(configTomlPath, nextToml, {
+        createBackup: true,
+        mode: 0o600,
+      });
       modifiedFiles.push(configTomlPath);
 
       // 3. Skill for interactive timeline usage
-      await mkdir(path.dirname(skillPath), { recursive: true });
-      await writeFile(skillPath, await readSkillContent(ctx.skillSourcePath), "utf8");
+      await atomicWriteText(skillPath, await readSkillContent(ctx.skillSourcePath), {
+        createBackup: false,
+        mode: 0o644,
+      });
       modifiedFiles.push(skillPath);
 
       notes.push("Reinicia Codex CLI; ya cuenta con hooks automáticos, MCP y la skill timer-travel.");
@@ -577,19 +1061,25 @@ export async function uninstallForHarness(
 
   switch (target) {
     case "opencode": {
-      const serverConfigPath =
+      const files =
         ctx.scope === "project"
-          ? path.join(ctx.projectDir, "opencode.json")
-          : path.join(ctx.homeDir, ".config", "opencode", "opencode.json");
-      const cliConfigPath = path.join(ctx.homeDir, ".config", "opencode", "cli.json");
+          ? [path.join(ctx.projectDir, "opencode.json")]
+          : [
+              path.join(ctx.homeDir, ".config", "opencode", "opencode.json"),
+              path.join(ctx.homeDir, ".config", "opencode", "cli.json"),
+            ];
 
-      for (const file of [serverConfigPath, cliConfigPath]) {
+      for (const file of files) {
         if (!existsSync(file)) continue;
         const cfg = await readJsonObject(file);
         if (Array.isArray(cfg.plugins)) {
-          cfg.plugins = (cfg.plugins as unknown[]).filter((p) => !isTimerTravelPluginEntry(p));
-          await writeJsonObject(file, cfg);
-          modifiedFiles.push(file);
+          const prev = cfg.plugins as unknown[];
+          const next = prev.filter((p) => !isTimerTravelPluginEntry(p, ctx.packageRoot));
+          if (next.length !== prev.length) {
+            cfg.plugins = next;
+            await writeJsonObject(file, cfg);
+            modifiedFiles.push(file);
+          }
         }
       }
       break;
@@ -610,12 +1100,14 @@ export async function uninstallForHarness(
       if (existsSync(settingsPath)) {
         const settings = await readJsonObject(settingsPath);
         if (settings.hooks && typeof settings.hooks === "object" && !Array.isArray(settings.hooks)) {
-          removeHookEventEntries(settings.hooks as Record<string, unknown>, [
+          const changed = removeHookEventEntries(settings.hooks as Record<string, unknown>, [
             "UserPromptSubmit",
             "PreToolUse",
           ]);
-          await writeJsonObject(settingsPath, settings);
-          modifiedFiles.push(settingsPath);
+          if (changed) {
+            await writeJsonObject(settingsPath, settings);
+            modifiedFiles.push(settingsPath);
+          }
         }
       }
       if (existsSync(mcpConfigPath)) {
@@ -625,9 +1117,12 @@ export async function uninstallForHarness(
           typeof mcpCfg.mcpServers === "object" &&
           !Array.isArray(mcpCfg.mcpServers)
         ) {
-          delete (mcpCfg.mcpServers as Record<string, unknown>)["timer-travel"];
-          await writeJsonObject(mcpConfigPath, mcpCfg);
-          modifiedFiles.push(mcpConfigPath);
+          const servers = mcpCfg.mcpServers as Record<string, unknown>;
+          if (Object.prototype.hasOwnProperty.call(servers, "timer-travel")) {
+            delete servers["timer-travel"];
+            await writeJsonObject(mcpConfigPath, mcpCfg);
+            modifiedFiles.push(mcpConfigPath);
+          }
         }
       }
       if (existsSync(commandPath)) {
@@ -649,19 +1144,24 @@ export async function uninstallForHarness(
       if (existsSync(hooksPath)) {
         const hooksDoc = await readJsonObject(hooksPath);
         if (hooksDoc.hooks && typeof hooksDoc.hooks === "object" && !Array.isArray(hooksDoc.hooks)) {
-          removeHookEventEntries(hooksDoc.hooks as Record<string, unknown>, [
+          const changed = removeHookEventEntries(hooksDoc.hooks as Record<string, unknown>, [
             "UserPromptSubmit",
             "PreToolUse",
           ]);
-          await writeJsonObject(hooksPath, hooksDoc);
-          modifiedFiles.push(hooksPath);
+          if (changed) {
+            await writeJsonObject(hooksPath, hooksDoc);
+            modifiedFiles.push(hooksPath);
+          }
         }
       }
       if (existsSync(configTomlPath)) {
         const current = await readFile(configTomlPath, "utf8");
         const cleaned = removeTomlMcpBlock(current);
         if (cleaned !== current) {
-          await writeFile(configTomlPath, cleaned, "utf8");
+          await atomicWriteText(configTomlPath, cleaned, {
+            createBackup: true,
+            mode: 0o600,
+          });
           modifiedFiles.push(configTomlPath);
         }
       }
@@ -681,21 +1181,32 @@ export async function uninstallForHarness(
 
       if (existsSync(settingsPath)) {
         const settings = await readJsonObject(settingsPath);
+        let changed = false;
         if (
           settings.mcpServers &&
           typeof settings.mcpServers === "object" &&
           !Array.isArray(settings.mcpServers)
         ) {
-          delete (settings.mcpServers as Record<string, unknown>)["timer-travel"];
+          const servers = settings.mcpServers as Record<string, unknown>;
+          if (Object.prototype.hasOwnProperty.call(servers, "timer-travel")) {
+            delete servers["timer-travel"];
+            changed = true;
+          }
         }
         if (settings.hooks && typeof settings.hooks === "object" && !Array.isArray(settings.hooks)) {
-          removeHookEventEntries(settings.hooks as Record<string, unknown>, [
-            "BeforeAgent",
-            "BeforeTool",
-          ]);
+          if (
+            removeHookEventEntries(settings.hooks as Record<string, unknown>, [
+              "BeforeAgent",
+              "BeforeTool",
+            ])
+          ) {
+            changed = true;
+          }
         }
-        await writeJsonObject(settingsPath, settings);
-        modifiedFiles.push(settingsPath);
+        if (changed) {
+          await writeJsonObject(settingsPath, settings);
+          modifiedFiles.push(settingsPath);
+        }
       }
       break;
     }
@@ -715,20 +1226,25 @@ export async function uninstallForHarness(
           typeof mcpDoc.mcpServers === "object" &&
           !Array.isArray(mcpDoc.mcpServers)
         ) {
-          delete (mcpDoc.mcpServers as Record<string, unknown>)["timer-travel"];
-          await writeJsonObject(mcpPath, mcpDoc);
-          modifiedFiles.push(mcpPath);
+          const servers = mcpDoc.mcpServers as Record<string, unknown>;
+          if (Object.prototype.hasOwnProperty.call(servers, "timer-travel")) {
+            delete servers["timer-travel"];
+            await writeJsonObject(mcpPath, mcpDoc);
+            modifiedFiles.push(mcpPath);
+          }
         }
       }
       if (existsSync(hooksPath)) {
         const hooksDoc = await readJsonObject(hooksPath);
         if (hooksDoc.hooks && typeof hooksDoc.hooks === "object" && !Array.isArray(hooksDoc.hooks)) {
-          removeHookEventEntries(hooksDoc.hooks as Record<string, unknown>, [
+          const changed = removeHookEventEntries(hooksDoc.hooks as Record<string, unknown>, [
             "beforeSubmitPrompt",
             "beforeShellExecution",
           ]);
-          await writeJsonObject(hooksPath, hooksDoc);
-          modifiedFiles.push(hooksPath);
+          if (changed) {
+            await writeJsonObject(hooksPath, hooksDoc);
+            modifiedFiles.push(hooksPath);
+          }
         }
       }
       break;
