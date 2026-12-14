@@ -82,7 +82,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepare": "npm run build",
-    "clean": "rm -rf dist .test-dist",
+    "clean": "node -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('.test-dist',{recursive:true,force:true});\"",
     "rebuild": "npm run clean && npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && tsc -p tsconfig.test.json && node -e \"const fs=require('fs'),cp=require('child_process');const files=fs.readdirSync('.test-dist').filter(f=>f.endsWith('.test.js')).map(f=>'.test-dist/'+f);process.exit(cp.spawnSync(process.execPath,['--test',...files],{stdio:'inherit'}).status??1)\"",
