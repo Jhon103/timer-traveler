@@ -364,6 +364,8 @@ describe("Installer Hardening", () => {
         assert.equal(isTimerTravelPluginEntry("my-timer-travel-plugin"), false);
         assert.equal(isTimerTravelPluginEntry("/home/user/timer-travel/other-plugin"), false);
         assert.equal(isTimerTravelPluginEntry({ package: "timer-travel-extras" }), false);
+        assert.equal(isTimerTravelPluginEntry("@other-org/timer-travel"), false);
+        assert.equal(isTimerTravelPluginEntry({ package: "@other-org/timer-traveler" }), false);
 
         await mkdir(path.join(sb.home, ".config", "opencode"), { recursive: true });
         await writeFile(
@@ -371,6 +373,7 @@ describe("Installer Hardening", () => {
           JSON.stringify({
             plugins: [
               "timer-travel-extras",
+              "@other-org/timer-travel",
               { package: "/home/user/timer-travel/other-plugin" },
             ],
           }),
@@ -384,6 +387,7 @@ describe("Installer Hardening", () => {
         ) as { plugins: unknown[] };
         assert.deepEqual(ocAfter.plugins, [
           "timer-travel-extras",
+          "@other-org/timer-travel",
           { package: "/home/user/timer-travel/other-plugin" },
         ]);
       } finally {
