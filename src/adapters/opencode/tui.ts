@@ -2,6 +2,8 @@ import type { DialogSelectOption } from "@opencode/plugin/tui/context";
 import type { Definition as TuiPluginDefinition } from "@opencode/plugin/tui/plugin";
 import {
   MAX_FILE_SIZE_MB,
+  MAX_IGNORE_PATTERNS,
+  MAX_IGNORE_PATTERN_LENGTH,
   MAX_SNAPSHOTS,
   MIN_FILE_SIZE_MB,
   MIN_SNAPSHOTS,
@@ -11,14 +13,27 @@ import {
   formatDiffBadge,
   formatRelativeTime,
   formatTriggerBadge,
+  redactSensitiveText,
+  sanitizeTerminalText,
   type CaptureResult,
+  type MetadataStatus,
+  type QuickTimelineCounts,
   type RewindResult,
   type SnapshotDiffReport,
   type SnapshotSummary,
   type TimelineStatus,
   type TimerTravelConfig,
+  type TimerTravelConfigPatch,
 } from "../../core/index.js";
 import { TimerTravelRpc } from "./rpc.js";
+
+const MAX_LABEL_LENGTH = 200;
+const MAX_DIFF_PREVIEW_LINE_LENGTH = 180;
+const MAX_DIFF_ALERT_FILES = 12;
+const MAX_DIFF_ALERT_LINES_PER_FILE = 6;
+const MAX_REWIND_CONFIRM_FILES = 8;
+const STRICT_INT_RE = /^\d+$/;
+const STRICT_DECIMAL_RE = /^\d+(?:\.\d+)?$/;
 
 type TimelineChoice =
   | { readonly kind: "live" }
@@ -40,42 +55,68 @@ type ConfigChoice =
   | "clearAll"
   | "done";
 
+interface ConfigDialogState {
+  config: TimerTravelConfig;
+  snapshotCount: number;
+  diskBytes: number | null;
+  blobCount: number | null;
+  storageDir: string;
+}
+
+function cleanSingleLine(text: string, maxLen = MAX_LABEL_LENGTH): string {
+  const clean = sanitizeTerminalText(text).replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen)}…`;
+}
+
+function cleanPreviewLine(line: string, maxLen = MAX_DIFF_PREVIEW_LINE_LENGTH): string {
+  const clean = sanitizeTerminalText(line).replace(/\n/g, " ");
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen)}…`;
+}
+
 function formatError(err: unknown): string {
-  if (err instanceof Error) return err.message;
+  if (err instanceof Error) return sanitizeTerminalText(err.message);
   if (err && typeof err === "object" && "message" in err) {
-    return String((err as { message: unknown }).message);
+    return sanitizeTerminalText(String((err as { message: unknown }).message));
   }
-  return String(err);
+  return sanitizeTerminalText(String(err));
 }
 
 function buildDiffAlertMessage(report: SnapshotDiffReport): string {
+  const baseLabel = cleanSingleLine(report.baseLabel);
+  const targetLabel = cleanSingleLine(report.targetLabel);
+
   if (report.counts.total === 0) {
-    return `Sin diferencias entre "${report.baseLabel}" y "${report.targetLabel}".`;
+    return `Sin diferencias entre "${baseLabel}" y "${targetLabel}".`;
   }
 
   const header = [
-    `Base:   ${report.baseLabel}`,
-    `Actual: ${report.targetLabel}`,
+    `Base:   ${baseLabel}`,
+    `Actual: ${targetLabel}`,
     `Resumen: ${formatDiffBadge(report.counts)} (${report.counts.total} archivo(s))`,
     "",
   ];
 
+  const shownFiles = report.files.slice(0, MAX_DIFF_ALERT_FILES);
   const blocks: string[] = [];
-  for (const file of report.files.slice(0, 12)) {
+  for (const file of shownFiles) {
     const icon =
       file.status === "added" ? "[+]" : file.status === "deleted" ? "[-]" : "[~]";
+    const safePath = cleanSingleLine(file.path, 240);
     const snippet = file.preview
-      ? file.preview
+      ? sanitizeTerminalText(file.preview)
           .split("\n")
-          .slice(0, 6)
-          .map((l) => `    ${l}`)
+          .slice(0, MAX_DIFF_ALERT_LINES_PER_FILE)
+          .map((l) => `    ${cleanPreviewLine(l)}`)
           .join("\n")
       : "";
-    blocks.push(snippet ? `${icon} ${file.path}\n${snippet}` : `${icon} ${file.path}`);
+    blocks.push(snippet ? `${icon} ${safePath}\n${snippet}` : `${icon} ${safePath}`);
   }
 
-  if (report.counts.total > 12) {
-    blocks.push(`... y ${report.counts.total - 12} archivo(s) más.`);
+  const remaining = Math.max(0, report.counts.total - shownFiles.length);
+  if (remaining > 0) {
+    blocks.push(`... y ${remaining} archivo(s) más.`);
   }
 
   return [...header, ...blocks].join("\n");
@@ -86,8 +127,9 @@ function buildRewindConfirmMessage(
   diff: SnapshotDiffReport,
   saveBeforeRewind: boolean,
 ): string {
+  const safeLabel = cleanSingleLine(snapshot.label);
   const lines = [
-    `Objetivo: #${snapshot.seq} — ${snapshot.label}`,
+    `Objetivo: #${snapshot.seq} — ${safeLabel}`,
     `Capturado: ${formatClockTime(snapshot.createdAt)} (${formatRelativeTime(snapshot.createdAt)})`,
     "",
   ];
@@ -100,14 +142,17 @@ function buildRewindConfirmMessage(
     lines.push(
       `Cambios al rebobinar: ${diff.counts.modified} restaurados, ${diff.counts.deleted} recreados, ${diff.counts.added} eliminados.`,
     );
-    const previewFiles = diff.files.slice(0, 8).map((f) => {
-      if (f.status === "added") return `  - eliminar: ${f.path}`;
-      if (f.status === "deleted") return `  + recrear:  ${f.path}`;
-      return `  ~ restaurar: ${f.path}`;
+    const shownFiles = diff.files.slice(0, MAX_REWIND_CONFIRM_FILES);
+    const previewFiles = shownFiles.map((f) => {
+      const safePath = cleanSingleLine(f.path, 240);
+      if (f.status === "added") return `  - eliminar: ${safePath}`;
+      if (f.status === "deleted") return `  + recrear:  ${safePath}`;
+      return `  ~ restaurar: ${safePath}`;
     });
     lines.push(...previewFiles);
-    if (diff.counts.total > 8) {
-      lines.push(`  ... y ${diff.counts.total - 8} archivo(s) más.`);
+    const remaining = Math.max(0, diff.counts.total - shownFiles.length);
+    if (remaining > 0) {
+      lines.push(`  ... y ${remaining} archivo(s) más.`);
     }
   }
 
@@ -126,6 +171,7 @@ const plugin: TuiPluginDefinition = {
   id: "timer-travel",
   setup(ctx) {
     const rpc = ctx.client.rpc(TimerTravelRpc);
+    const rpcAny = rpc as unknown as Record<string, unknown>;
 
     const callOptions = () => {
       const loc = ctx.location ?? ctx.data.location.default();
@@ -154,6 +200,24 @@ const plugin: TuiPluginDefinition = {
       });
     });
 
+    let dialogFlowActive = false;
+
+    async function runGuardedDialog(flow: () => Promise<void>): Promise<void> {
+      if (dialogFlowActive) return;
+      dialogFlowActive = true;
+      try {
+        await flow();
+      } catch (err) {
+        ctx.ui.toast.show({
+          title: "Timer Travel",
+          message: `Error inesperado: ${formatError(err)}`,
+          variant: "error",
+        });
+      } finally {
+        dialogFlowActive = false;
+      }
+    }
+
     async function fetchStatus(): Promise<TimelineStatus> {
       const raw = await rpc.status({}, callOptions());
       const status = raw as unknown as TimelineStatus;
@@ -163,6 +227,57 @@ const plugin: TuiPluginDefinition = {
         draft.activeSnapshotSeq = status.activeSnapshotSeq;
       });
       return status;
+    }
+
+    async function fetchQuickCountsWarmup(): Promise<void> {
+      if (typeof rpcAny.quickCounts === "function") {
+        const counts = (await rpc.quickCounts({}, callOptions())) as unknown as QuickTimelineCounts;
+        setState((draft) => {
+          draft.snapshotCount = counts.snapshotCount;
+          draft.maxSnapshots = counts.maxSnapshots;
+          draft.activeSnapshotSeq = counts.activeSnapshotSeq;
+        });
+        return;
+      }
+      await fetchStatus();
+    }
+
+    async function loadConfigDialogState(
+      initialStatus?: TimelineStatus,
+    ): Promise<ConfigDialogState> {
+      if (initialStatus) {
+        return {
+          config: initialStatus.config,
+          snapshotCount: initialStatus.stats.snapshotCount,
+          diskBytes: initialStatus.stats.diskBytes,
+          blobCount: initialStatus.stats.blobCount,
+          storageDir: initialStatus.stats.storageDir,
+        };
+      }
+      if (typeof rpcAny.metadataStatus === "function") {
+        const meta = (await rpc.metadataStatus({}, callOptions())) as unknown as MetadataStatus;
+        setState((draft) => {
+          draft.snapshotCount = meta.snapshots.length;
+          draft.maxSnapshots = meta.config.maxSnapshots;
+          const active = meta.snapshots.find((s) => s.id === meta.activeSnapshotId);
+          draft.activeSnapshotSeq = active?.seq ?? meta.snapshots[0]?.seq ?? null;
+        });
+        return {
+          config: meta.config,
+          snapshotCount: meta.snapshots.length,
+          diskBytes: null,
+          blobCount: null,
+          storageDir: meta.storageDir,
+        };
+      }
+      const status = await fetchStatus();
+      return {
+        config: status.config,
+        snapshotCount: status.stats.snapshotCount,
+        diskBytes: status.stats.diskBytes,
+        blobCount: status.stats.blobCount,
+        storageDir: status.stats.storageDir,
+      };
     }
 
     async function createSnapshotFlow(inlineLabel?: string): Promise<boolean> {
@@ -178,9 +293,15 @@ const plugin: TuiPluginDefinition = {
         label = entered.trim() || "Checkpoint manual";
       }
 
+      const safeLabel =
+        redactSensitiveText(sanitizeTerminalText(label))
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, MAX_LABEL_LENGTH) || "Checkpoint manual";
+
       try {
         const result = (await rpc.capture(
-          { label, force: true },
+          { label: safeLabel, force: true },
           callOptions(),
         )) as unknown as CaptureResult;
         if (result.snapshot) {
@@ -190,7 +311,7 @@ const plugin: TuiPluginDefinition = {
               : "";
           ctx.ui.toast.show({
             title: "Timer Travel",
-            message: `Snapshot #${result.snapshot.seq} guardado: "${result.snapshot.label}"${evictedText}`,
+            message: `Snapshot #${result.snapshot.seq} guardado: "${cleanSingleLine(result.snapshot.label)}"${evictedText}`,
             variant: "success",
             duration: 3500,
           });
@@ -284,7 +405,7 @@ const plugin: TuiPluginDefinition = {
     async function confirmAndDeleteSnapshot(snapshot: SnapshotSummary): Promise<boolean> {
       const ok = await ctx.ui.dialog.confirm({
         title: `Eliminar Snapshot #${snapshot.seq}`,
-        message: `¿Eliminar permanentemente "#${snapshot.seq} ${snapshot.label}"?\nLos archivos en tu proyecto actual NO se modificarán.`,
+        message: `¿Eliminar permanentemente "#${snapshot.seq} ${cleanSingleLine(snapshot.label)}"?\nLos archivos en tu proyecto actual NO se modificarán.`,
         label: { confirm: "Eliminar", cancel: "Cancelar" },
       });
       if (!ok) return false;
@@ -333,8 +454,51 @@ const plugin: TuiPluginDefinition = {
       }
     }
 
-    async function pickMaxSnapshots(current: number): Promise<void> {
-      type LimitValue = { readonly type: "preset"; readonly value: number } | { readonly type: "custom" };
+    async function applyConfigUpdate(
+      state: ConfigDialogState,
+      patch: TimerTravelConfigPatch,
+      toastOnSuccess?: (res: { config: TimerTravelConfig; evictedCount: number }) => {
+        message: string;
+        variant: "success" | "info";
+      } | null,
+    ): Promise<boolean> {
+      try {
+        const res = (await rpc.updateConfig(patch, callOptions())) as unknown as {
+          config: TimerTravelConfig;
+          evictedCount: number;
+        };
+        state.config = res.config;
+        if (typeof res.evictedCount === "number" && res.evictedCount > 0) {
+          state.snapshotCount = Math.max(0, state.snapshotCount - res.evictedCount);
+        }
+        setState((draft) => {
+          draft.maxSnapshots = res.config.maxSnapshots;
+          draft.snapshotCount = state.snapshotCount;
+        });
+        const toast = toastOnSuccess?.(res);
+        if (toast) {
+          ctx.ui.toast.show({
+            title: "Timer Travel",
+            message: toast.message,
+            variant: toast.variant,
+          });
+        }
+        return true;
+      } catch (err) {
+        ctx.ui.toast.show({
+          title: "Timer Travel",
+          message: `No se pudo actualizar la configuración: ${formatError(err)}`,
+          variant: "error",
+        });
+        return false;
+      }
+    }
+
+    async function pickMaxSnapshots(state: ConfigDialogState): Promise<boolean> {
+      const current = state.config.maxSnapshots;
+      type LimitValue =
+        | { readonly type: "preset"; readonly value: number }
+        | { readonly type: "custom" };
       const options: DialogSelectOption<LimitValue>[] = [
         ...SNAPSHOT_PRESETS.map((preset) => ({
           title: preset.label,
@@ -344,7 +508,8 @@ const plugin: TuiPluginDefinition = {
         })),
         {
           title: `Valor personalizado (${MIN_SNAPSHOTS} - ${MAX_SNAPSHOTS})...`,
-          description: "Define manualmente cuántos snapshots máximos conservar según tu memoria y disco",
+          description:
+            "Define manualmente cuántos snapshots máximos conservar según tu memoria y disco",
           value: { type: "custom" as const },
         },
       ];
@@ -354,7 +519,7 @@ const plugin: TuiPluginDefinition = {
         placeholder: "Selecciona un perfil o ingresa un número personalizado...",
         options,
       });
-      if (!chosen) return;
+      if (!chosen) return false;
 
       let nextLimit: number;
       if (chosen.type === "preset") {
@@ -366,89 +531,102 @@ const plugin: TuiPluginDefinition = {
           placeholder: String(current),
           value: String(current),
         });
-        if (raw === undefined) return;
-        const parsed = Number.parseInt(raw.trim(), 10);
-        if (!Number.isFinite(parsed) || parsed < MIN_SNAPSHOTS || parsed > MAX_SNAPSHOTS) {
+        if (raw === undefined) return false;
+        const trimmed = raw.trim();
+        if (!STRICT_INT_RE.test(trimmed)) {
           ctx.ui.toast.show({
             title: "Timer Travel",
-            message: `Valor inválido. Ingresa un número entre ${MIN_SNAPSHOTS} y ${MAX_SNAPSHOTS}.`,
+            message: `Valor inválido. Ingresa un número entero entre ${MIN_SNAPSHOTS} y ${MAX_SNAPSHOTS}.`,
             variant: "warning",
           });
-          return;
+          return false;
+        }
+        const parsed = Number.parseInt(trimmed, 10);
+        if (!Number.isSafeInteger(parsed) || parsed < MIN_SNAPSHOTS || parsed > MAX_SNAPSHOTS) {
+          ctx.ui.toast.show({
+            title: "Timer Travel",
+            message: `Valor inválido. Ingresa un número entero entre ${MIN_SNAPSHOTS} y ${MAX_SNAPSHOTS}.`,
+            variant: "warning",
+          });
+          return false;
         }
         nextLimit = parsed;
       }
 
-      try {
-        const res = (await rpc.updateConfig(
-          { maxSnapshots: nextLimit },
-          callOptions(),
-        )) as unknown as { config: TimerTravelConfig; evictedCount: number };
+      return applyConfigUpdate(state, { maxSnapshots: nextLimit }, (res) => {
         const pruned =
           res.evictedCount > 0
             ? ` (${res.evictedCount} snapshot(s) antiguos eliminados para ajustar el límite)`
             : "";
-        ctx.ui.toast.show({
-          title: "Timer Travel",
+        return {
           message: `Límite actualizado a ${res.config.maxSnapshots} snapshots${pruned}.`,
           variant: "success",
-        });
+        };
+      });
+    }
+
+    async function openConfigDialog(initialStatus?: TimelineStatus): Promise<boolean> {
+      let state: ConfigDialogState;
+      try {
+        state = await loadConfigDialogState(initialStatus);
       } catch (err) {
         ctx.ui.toast.show({
           title: "Timer Travel",
-          message: `No se pudo actualizar el límite: ${formatError(err)}`,
+          message: `No se pudo leer la configuración: ${formatError(err)}`,
           variant: "error",
         });
+        return false;
       }
-    }
 
-    async function openConfigDialog(): Promise<void> {
+      let changed = false;
+
       while (true) {
-        let status: TimelineStatus;
-        try {
-          status = await fetchStatus();
-        } catch (err) {
-          ctx.ui.toast.show({
-            title: "Timer Travel",
-            message: `No se pudo leer la configuración: ${formatError(err)}`,
-            variant: "error",
-          });
-          return;
-        }
+        const { config } = state;
+        const diskInfo =
+          state.diskBytes !== null && state.blobCount !== null
+            ? ` (${formatBytes(state.diskBytes)} en disco, ${state.blobCount} blobs únicos)`
+            : "";
+        const ignoreDisplay =
+          config.ignore.length > 0
+            ? cleanSingleLine(config.ignore.join(", "), 180)
+            : "Ninguno configurado (ej: *.log, tmp/, assets/*.mp4)";
 
-        const { config, stats } = status;
         const options: DialogSelectOption<ConfigChoice>[] = [
           {
             title: `Límite máximo de snapshots: ${config.maxSnapshots}`,
-            description: `Actualmente guardados: ${stats.snapshotCount}/${config.maxSnapshots} (${formatBytes(stats.diskBytes)} en disco, ${stats.blobCount} blobs únicos)`,
+            description: `Actualmente guardados: ${state.snapshotCount}/${config.maxSnapshots}${diskInfo}`,
             footer: "Cambiar",
             category: "Memoria y Retención",
             value: "maxSnapshots",
           },
           {
             title: `Tamaño máximo por archivo: ${config.maxFileSizeMB} MB`,
-            description: "Archivos más grandes se omiten automáticamente para mantener velocidad y baja memoria",
+            description:
+              "Archivos más grandes se omiten automáticamente para mantener velocidad y baja memoria",
             footer: "Editar",
             category: "Memoria y Retención",
             value: "maxFileSizeMB",
           },
           {
             title: `Captura automática antes de cada acción: ${config.autoCapture ? "ACTIVA" : "PAUSADA"}`,
-            description: "Guarda un snapshot automáticamente antes de editar archivos o ejecutar comandos",
+            description:
+              "Guarda un snapshot automáticamente antes de editar archivos o ejecutar comandos",
             footer: config.autoCapture ? "ON" : "OFF",
             category: "Automatización",
             value: "toggleAutoCapture",
           },
           {
             title: `Capturar antes de cada prompt: ${config.captureBeforePrompt ? "ACTIVA" : "DESACTIVADA"}`,
-            description: "Respalda tus cambios manuales previos justo antes de que el agente procese tu solicitud",
+            description:
+              "Respalda tus cambios manuales previos justo antes de que el agente procese tu solicitud",
             footer: config.captureBeforePrompt ? "ON" : "OFF",
             category: "Automatización",
             value: "toggleCaptureBeforePrompt",
           },
           {
             title: `Respaldo automático antes de rebobinar: ${config.saveBeforeRewind ? "ACTIVO" : "DESACTIVADO"}`,
-            description: "Guarda el estado actual antes de viajar a otro snapshot para poder volver adelante sin perder nada",
+            description:
+              "Guarda el estado actual antes de viajar a otro snapshot para poder volver adelante sin perder nada",
             footer: config.saveBeforeRewind ? "ON" : "OFF",
             category: "Seguridad",
             value: "toggleSaveBeforeRewind",
@@ -462,19 +640,16 @@ const plugin: TuiPluginDefinition = {
           },
           {
             title: `Patrones ignorados adicionales (${config.ignore.length})`,
-            description:
-              config.ignore.length > 0
-                ? config.ignore.join(", ")
-                : "Ninguno configurado (ej: *.log, tmp/, assets/*.mp4)",
+            description: ignoreDisplay,
             footer: "Editar",
             category: "Filtros",
             value: "editIgnore",
           },
           {
-            title: `Vaciar todos los snapshots (${stats.snapshotCount})`,
-            description: `Almacenamiento externo: ${stats.storageDir}`,
+            title: `Vaciar todos los snapshots (${state.snapshotCount})`,
+            description: `Almacenamiento externo: ${cleanSingleLine(state.storageDir, 220)}`,
             category: "Mantenimiento",
-            disabled: stats.snapshotCount === 0,
+            disabled: state.snapshotCount === 0,
             value: "clearAll",
           },
           {
@@ -490,23 +665,32 @@ const plugin: TuiPluginDefinition = {
           options,
         });
 
-        if (!choice || choice === "done") return;
+        if (!choice || choice === "done") return changed;
 
         if (choice === "maxSnapshots") {
-          await pickMaxSnapshots(config.maxSnapshots);
+          if (await pickMaxSnapshots(state)) changed = true;
         } else if (choice === "toggleAutoCapture") {
-          await rpc.updateConfig({ autoCapture: !config.autoCapture }, callOptions());
-          ctx.ui.toast.show({
-            title: "Timer Travel",
-            message: !config.autoCapture ? "Captura automática ACTIVADA." : "Captura automática PAUSADA.",
-            variant: "info",
-          });
+          const next = !config.autoCapture;
+          if (
+            await applyConfigUpdate(state, { autoCapture: next }, () => ({
+              message: next ? "Captura automática ACTIVADA." : "Captura automática PAUSADA.",
+              variant: "info",
+            }))
+          ) {
+            changed = true;
+          }
         } else if (choice === "toggleCaptureBeforePrompt") {
-          await rpc.updateConfig({ captureBeforePrompt: !config.captureBeforePrompt }, callOptions());
+          if (await applyConfigUpdate(state, { captureBeforePrompt: !config.captureBeforePrompt })) {
+            changed = true;
+          }
         } else if (choice === "toggleSaveBeforeRewind") {
-          await rpc.updateConfig({ saveBeforeRewind: !config.saveBeforeRewind }, callOptions());
+          if (await applyConfigUpdate(state, { saveBeforeRewind: !config.saveBeforeRewind })) {
+            changed = true;
+          }
         } else if (choice === "toggleRespectGitignore") {
-          await rpc.updateConfig({ respectGitignore: !config.respectGitignore }, callOptions());
+          if (await applyConfigUpdate(state, { respectGitignore: !config.respectGitignore })) {
+            changed = true;
+          }
         } else if (choice === "maxFileSizeMB") {
           const raw = await ctx.ui.dialog.prompt({
             title: "Tamaño Máximo por Archivo (MB)",
@@ -514,14 +698,17 @@ const plugin: TuiPluginDefinition = {
             value: String(config.maxFileSizeMB),
           });
           if (raw !== undefined) {
-            const parsed = Number.parseFloat(raw.trim());
+            const trimmed = raw.trim();
+            const parsed = STRICT_DECIMAL_RE.test(trimmed) ? Number.parseFloat(trimmed) : Number.NaN;
             if (Number.isFinite(parsed) && parsed >= MIN_FILE_SIZE_MB && parsed <= MAX_FILE_SIZE_MB) {
-              await rpc.updateConfig({ maxFileSizeMB: parsed }, callOptions());
-              ctx.ui.toast.show({
-                title: "Timer Travel",
-                message: `Límite por archivo actualizado a ${parsed} MB.`,
-                variant: "success",
-              });
+              if (
+                await applyConfigUpdate(state, { maxFileSizeMB: parsed }, (res) => ({
+                  message: `Límite por archivo actualizado a ${res.config.maxFileSizeMB} MB.`,
+                  variant: "success",
+                }))
+              ) {
+                changed = true;
+              }
             } else {
               ctx.ui.toast.show({
                 title: "Timer Travel",
@@ -533,23 +720,35 @@ const plugin: TuiPluginDefinition = {
         } else if (choice === "editIgnore") {
           const raw = await ctx.ui.dialog.prompt({
             title: "Patrones Ignorados Adicionales",
-            description: "Separados por comas (ejemplo: *.log, tmp/, data/*.csv):",
+            description: `Separados por comas (máximo ${MAX_IGNORE_PATTERNS} patrones, ej: *.log, tmp/, data/*.csv):`,
             value: config.ignore.join(", "),
           });
           if (raw !== undefined) {
-            const items = raw
-              .split(",")
-              .map((s) => s.trim())
-              .filter(Boolean);
-            await rpc.updateConfig({ ignore: items }, callOptions());
-            ctx.ui.toast.show({
-              title: "Timer Travel",
-              message: `Patrones ignorados actualizados (${items.length}).`,
-              variant: "success",
-            });
+            const items = Array.from(
+              new Set(
+                raw
+                  .split(",")
+                  .map((s) => sanitizeTerminalText(s).trim())
+                  .filter((s) => s.length > 0 && s.length <= MAX_IGNORE_PATTERN_LENGTH),
+              ),
+            ).slice(0, MAX_IGNORE_PATTERNS);
+            if (
+              await applyConfigUpdate(state, { ignore: items }, (res) => ({
+                message: `Patrones ignorados actualizados (${res.config.ignore.length}).`,
+                variant: "success",
+              }))
+            ) {
+              changed = true;
+            }
           }
         } else if (choice === "clearAll") {
-          await confirmAndClearAll(stats.snapshotCount);
+          const cleared = await confirmAndClearAll(state.snapshotCount);
+          if (cleared) {
+            state.snapshotCount = 0;
+            state.diskBytes = 0;
+            state.blobCount = 0;
+            changed = true;
+          }
         }
       }
     }
@@ -557,65 +756,73 @@ const plugin: TuiPluginDefinition = {
     async function openSnapshotActions(
       snapshot: SnapshotSummary,
       config: TimerTravelConfig,
-    ): Promise<"done" | "refresh"> {
-      const action = await ctx.ui.dialog.select<SnapshotActionChoice>({
-        title: `Snapshot #${snapshot.seq} — ${snapshot.label}`,
-        placeholder: "¿Qué deseas hacer con este snapshot?",
-        options: [
-          {
-            title: `⏪ Rebobinar workspace a #${snapshot.seq}`,
-            description: config.saveBeforeRewind
-              ? "Restaura los archivos a esta versión (guarda respaldo automático del estado actual)"
-              : "Restaura los archivos exactamente a esta versión",
-            value: "rewind",
-          },
-          {
-            title: "🔍 Ver diferencias contra la versión actual",
-            description: "Inspecciona archivo por archivo qué cambiaría antes de rebobinar",
-            value: "diff",
-          },
-          {
-            title: "✕ Eliminar este snapshot",
-            description: "Borra solo este punto del historial de Timer Travel",
-            value: "delete",
-          },
-          {
-            title: "← Volver al Timeline",
-            value: "back",
-          },
-        ],
-      });
+    ): Promise<"done" | "refresh" | "unchanged"> {
+      while (true) {
+        const action = await ctx.ui.dialog.select<SnapshotActionChoice>({
+          title: `Snapshot #${snapshot.seq} — ${cleanSingleLine(snapshot.label)}`,
+          placeholder: "¿Qué deseas hacer con este snapshot?",
+          options: [
+            {
+              title: `⏪ Rebobinar workspace a #${snapshot.seq}`,
+              description: config.saveBeforeRewind
+                ? "Restaura los archivos a esta versión (guarda respaldo automático del estado actual)"
+                : "Restaura los archivos exactamente a esta versión",
+              value: "rewind",
+            },
+            {
+              title: "🔍 Ver diferencias contra la versión actual",
+              description: "Inspecciona archivo por archivo qué cambiaría antes de rebobinar",
+              value: "diff",
+            },
+            {
+              title: "✕ Eliminar este snapshot",
+              description: "Borra solo este punto del historial de Timer Travel",
+              value: "delete",
+            },
+            {
+              title: "← Volver al Timeline",
+              value: "back",
+            },
+          ],
+        });
 
-      if (!action || action === "back") return "refresh";
-      if (action === "rewind") {
-        const didRewind = await confirmAndRewind(snapshot, config);
-        return didRewind ? "done" : "refresh";
+        if (!action || action === "back") return "unchanged";
+        if (action === "rewind") {
+          const didRewind = await confirmAndRewind(snapshot, config);
+          return didRewind ? "done" : "unchanged";
+        }
+        if (action === "diff") {
+          await showSnapshotDiff(snapshot);
+          continue;
+        }
+        if (action === "delete") {
+          const deleted = await confirmAndDeleteSnapshot(snapshot);
+          return deleted ? "refresh" : "unchanged";
+        }
+        return "unchanged";
       }
-      if (action === "diff") {
-        await showSnapshotDiff(snapshot);
-        return openSnapshotActions(snapshot, config);
-      }
-      if (action === "delete") {
-        await confirmAndDeleteSnapshot(snapshot);
-        return "refresh";
-      }
-      return "refresh";
     }
 
     async function openTimeline(): Promise<void> {
+      let cachedStatus: TimelineStatus | null = null;
+      let needsRefresh = true;
+
       while (true) {
-        let status: TimelineStatus;
-        try {
-          status = await fetchStatus();
-        } catch (err) {
-          ctx.ui.toast.show({
-            title: "Timer Travel",
-            message: `No se pudo conectar con el motor de snapshots: ${formatError(err)}`,
-            variant: "error",
-          });
-          return;
+        if (needsRefresh || !cachedStatus) {
+          try {
+            cachedStatus = await fetchStatus();
+            needsRefresh = false;
+          } catch (err) {
+            ctx.ui.toast.show({
+              title: "Timer Travel",
+              message: `No se pudo conectar con el motor de snapshots: ${formatError(err)}`,
+              variant: "error",
+            });
+            return;
+          }
         }
 
+        const status = cachedStatus;
         const liveTitle = status.liveDirty
           ? `● VERSIÓN ACTUAL (modificada: ${formatDiffBadge(status.liveChanges)})`
           : status.activeSnapshotSeq
@@ -650,7 +857,7 @@ const plugin: TuiPluginDefinition = {
             currentChoice = choice;
           }
           options.push({
-            title: `${isActive ? "▶ " : "  "}#${snap.seq}  ${snap.label}`,
+            title: `${isActive ? "▶ " : "  "}#${snap.seq}  ${cleanSingleLine(snap.label)}`,
             description: `[${formatTriggerBadge(snap.trigger)}] ${formatClockTime(snap.createdAt)} (${formatRelativeTime(snap.createdAt)}) • ${snap.fileCount} archivos • ${formatDiffBadge(snap.diffFromPrevious)}`,
             footer: isActive ? "ACTIVO" : formatBytes(snap.totalBytes),
             category: `Historial de Snapshots (${status.stats.snapshotCount}/${status.config.maxSnapshots})`,
@@ -667,7 +874,8 @@ const plugin: TuiPluginDefinition = {
           },
           {
             title: `⚙ Configurar Timer Travel (límite: ${status.config.maxSnapshots} snapshots)`,
-            description: "Ajusta cuántos snapshots guardar según tu memoria, auto-captura y filtros",
+            description:
+              "Ajusta cuántos snapshots guardar según tu memoria, auto-captura y filtros",
             category: "Acciones y Configuración",
             value: { kind: "config" },
           },
@@ -682,7 +890,7 @@ const plugin: TuiPluginDefinition = {
           });
         }
 
-        let deferredAction: (() => Promise<void>) | null = null;
+        let deferredAction: (() => Promise<boolean>) | null = null;
 
         const selected = await ctx.ui.dialog.select<TimelineChoice>({
           title: `⏱ Timer Travel — Timeline (${status.stats.snapshotCount}/${status.config.maxSnapshots})`,
@@ -697,7 +905,10 @@ const plugin: TuiPluginDefinition = {
               selection: "required",
               onTrigger: (value) => {
                 if (value.kind === "snapshot") {
-                  deferredAction = () => showSnapshotDiff(value.snapshot);
+                  deferredAction = async () => {
+                    await showSnapshotDiff(value.snapshot);
+                    return false;
+                  };
                   ctx.ui.dialog.clear();
                 }
               },
@@ -708,9 +919,7 @@ const plugin: TuiPluginDefinition = {
               side: "right",
               selection: "none",
               onTrigger: () => {
-                deferredAction = async () => {
-                  await createSnapshotFlow();
-                };
+                deferredAction = () => createSnapshotFlow();
                 ctx.ui.dialog.clear();
               },
             },
@@ -720,7 +929,7 @@ const plugin: TuiPluginDefinition = {
               side: "right",
               selection: "none",
               onTrigger: () => {
-                deferredAction = () => openConfigDialog();
+                deferredAction = () => openConfigDialog(status);
                 ctx.ui.dialog.clear();
               },
             },
@@ -731,9 +940,7 @@ const plugin: TuiPluginDefinition = {
               selection: "required",
               onTrigger: (value) => {
                 if (value.kind === "snapshot") {
-                  deferredAction = async () => {
-                    await confirmAndDeleteSnapshot(value.snapshot);
-                  };
+                  deferredAction = () => confirmAndDeleteSnapshot(value.snapshot);
                   ctx.ui.dialog.clear();
                 }
               },
@@ -742,29 +949,31 @@ const plugin: TuiPluginDefinition = {
         });
 
         if (deferredAction) {
-          const actionToRun: () => Promise<void> = deferredAction;
+          const actionToRun: () => Promise<boolean> = deferredAction;
           deferredAction = null;
-          await actionToRun();
+          const mutated = await actionToRun();
+          if (mutated) needsRefresh = true;
           continue;
         }
 
         if (!selected) return;
 
         if (selected.kind === "live" || selected.kind === "create") {
-          await createSnapshotFlow();
+          if (await createSnapshotFlow()) needsRefresh = true;
           continue;
         }
         if (selected.kind === "config") {
-          await openConfigDialog();
+          if (await openConfigDialog(status)) needsRefresh = true;
           continue;
         }
         if (selected.kind === "clear") {
-          await confirmAndClearAll(status.stats.snapshotCount);
+          if (await confirmAndClearAll(status.stats.snapshotCount)) needsRefresh = true;
           continue;
         }
         if (selected.kind === "snapshot") {
           const outcome = await openSnapshotActions(selected.snapshot, status.config);
           if (outcome === "done") return;
+          if (outcome === "refresh") needsRefresh = true;
           continue;
         }
       }
@@ -829,7 +1038,7 @@ const plugin: TuiPluginDefinition = {
             name: "tt",
             aliases: ["timer-travel", "rewind", "snapshots", "timer-traveler"],
           },
-          run: () => openTimeline(),
+          run: () => runGuardedDialog(() => openTimeline()),
         },
         {
           id: "timer-travel.snapshot",
@@ -843,9 +1052,10 @@ const plugin: TuiPluginDefinition = {
             aliases: ["timer-save", "checkpoint"],
             arguments: true,
           },
-          run: (input) => {
-            void createSnapshotFlow(input);
-          },
+          run: (input) =>
+            runGuardedDialog(async () => {
+              await createSnapshotFlow(input);
+            }),
         },
         {
           id: "timer-travel.undo",
@@ -858,12 +1068,13 @@ const plugin: TuiPluginDefinition = {
             name: "timer-undo",
             aliases: ["tt-undo", "undo-snapshot"],
           },
-          run: () => quickUndoFlow(),
+          run: () => runGuardedDialog(() => quickUndoFlow()),
         },
         {
           id: "timer-travel.config",
           title: "Timer Travel: Configurar Límite y Opciones",
-          description: "Configura cuántos snapshots guardar según tu memoria, auto-captura y filtros",
+          description:
+            "Configura cuántos snapshots guardar según tu memoria, auto-captura y filtros",
           group: "Timer Travel",
           palette: true,
           bind: false,
@@ -871,13 +1082,16 @@ const plugin: TuiPluginDefinition = {
             name: "timer-config",
             aliases: ["tt-config", "tt-settings"],
           },
-          run: () => openConfigDialog(),
+          run: () =>
+            runGuardedDialog(async () => {
+              await openConfigDialog();
+            }),
         },
       ],
     }));
 
-    // Warm up initial snapshot count quietly
-    void fetchStatus().catch(() => {});
+    // Warm up initial snapshot count quietly using lightweight quickCounts when supported
+    void fetchQuickCountsWarmup().catch(() => {});
 
     return () => {
       unsubscribeEvents();
