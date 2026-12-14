@@ -161,7 +161,7 @@ function buildLinePreview(beforeText: string, afterText: string, maxLines = 24):
   const midAfter = afterLines.slice(start, afterEnd + 1);
 
   if (midBefore.length === 0 && midAfter.length === 0) {
-    return "(solo cambios de fin de linea CRLF/LF)";
+    return "(solo cambios de fin de línea CRLF/LF)";
   }
 
   // Use true hunk-based LCS diff only when both sides are non-empty and within bounded complexity
@@ -179,7 +179,7 @@ function buildLinePreview(beforeText: string, afterText: string, maxLines = 24):
       if (ops[idx]!.kind !== "equal") changedIndices.push(idx);
     }
 
-    if (changedIndices.length === 0) return "(solo cambios de fin de linea CRLF/LF)";
+    if (changedIndices.length === 0) return "(solo cambios de fin de línea CRLF/LF)";
 
     const hunks: Array<{ start: number; end: number }> = [];
     for (const idx of changedIndices) {

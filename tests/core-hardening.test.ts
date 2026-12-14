@@ -560,6 +560,53 @@ describe("Core Hardening: Lock, Corruption Protection, Post-Rewind & Metadata AP
       await sb.cleanup();
     }
   });
+
+  it("aborts GC safely without deleting blobs when any live snapshot manifest is corrupt/unreadable", async () => {
+    const sb = await createSandbox();
+    try {
+      const engine = new SnapshotEngine({
+        workspaceDir: sb.workspace,
+        storageRoot: sb.storage,
+        initialConfig: { maxSnapshots: 3 },
+      });
+
+      await writeFile(path.join(sb.workspace, "keep.txt"), "unique-v1\n");
+      const s1 = await engine.capture({ label: "v1", trigger: "manual" });
+      await writeFile(path.join(sb.workspace, "keep.txt"), "unique-v2\n");
+      const s2 = await engine.capture({ label: "v2", trigger: "manual" });
+      await writeFile(path.join(sb.workspace, "keep.txt"), "unique-v3\n");
+      const s3 = await engine.capture({ label: "v3", trigger: "manual" });
+      assert.ok(s1.snapshot && s2.snapshot && s3.snapshot);
+
+      const s2ManifestPath = path.join(engine.storageDir, "snapshots", `${s2.snapshot.id}.json`);
+      const s2Manifest = JSON.parse(await readFile(s2ManifestPath, "utf8")) as {
+        files: Record<string, { hash: string }>;
+      };
+      const s2Hash = s2Manifest.files["keep.txt"]!.hash;
+      const s2BlobPath = path.join(engine.storageDir, "objects", s2Hash.slice(0, 2), `${s2Hash}.gz`);
+      assert.equal(existsSync(s2BlobPath), true);
+
+      // Corrupt live snapshot #2 manifest, then trigger deleteSnapshot(#3) which invokes full GC
+      await writeFile(s2ManifestPath, "{corrupt-manifest");
+      await engine.deleteSnapshot(s3.snapshot.id);
+
+      // Fail-safe GC must preserve s2's blob instead of deleting it
+      assert.equal(
+        existsSync(s2BlobPath),
+        true,
+        "GC must abort blob deletion when a remaining live snapshot manifest is unreadable",
+      );
+
+      // Also verify retention-eviction targeted GC aborts safely when a remaining manifest is unreadable
+      await writeFile(path.join(sb.workspace, "keep.txt"), "unique-v4\n");
+      await engine.capture({ label: "v4", trigger: "manual" });
+      await writeFile(path.join(sb.workspace, "keep.txt"), "unique-v5\n");
+      await engine.capture({ label: "v5", trigger: "manual" });
+      assert.equal(existsSync(s2BlobPath), true);
+    } finally {
+      await sb.cleanup();
+    }
+  });
 });
 
 describe("Core Hardening: Diff, Tools & Format", () => {
@@ -622,7 +669,7 @@ describe("Core Hardening: Diff, Tools & Format", () => {
       async () => Buffer.from("a\nb\n"),
       async () => Buffer.from("a\r\nb\r\n"),
     );
-    assert.match(crlfDiff[0]?.preview ?? "", /CRLF\/LF/);
+    assert.match(crlfDiff[0]?.preview ?? "", /línea CRLF\/LF/);
 
     // 6. compareFileTrees handles null-prototype & plain objects cleanly
     const counts = compareFileTrees(
