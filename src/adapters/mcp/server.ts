@@ -1,17 +1,24 @@
 #!/usr/bin/env node
+import { realpathSync, statSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   MAX_FILE_SIZE_MB,
+  MAX_IGNORE_PATTERNS,
+  MAX_IGNORE_PATTERN_LENGTH,
   MAX_SNAPSHOTS,
   MIN_FILE_SIZE_MB,
   MIN_SNAPSHOTS,
   SnapshotEngine,
+  SnapshotEngineError,
   formatBytes,
   formatClockTime,
   formatDiffBadge,
   formatRelativeTime,
   formatTriggerBadge,
+  redactSensitiveText,
+  sanitizeTerminalText,
   type TimerTravelConfigPatch,
 } from "../../core/index.js";
 
@@ -19,12 +26,14 @@ const SERVER_NAME = "timer-travel";
 const SERVER_VERSION = "0.3.0";
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 
-interface JsonRpcRequest {
-  readonly jsonrpc?: string;
-  readonly id?: string | number | null;
-  readonly method: string;
-  readonly params?: Record<string, unknown>;
-}
+export const MAX_MCP_HEADER_BYTES = 16 * 1024;
+export const MAX_MCP_MESSAGE_BYTES = 8 * 1024 * 1024;
+const MAX_PENDING_REQUESTS = 64;
+const MAX_LABEL_LENGTH = 200;
+const DEFAULT_LIST_LIMIT = 50;
+const MAX_LIST_LIMIT = 200;
+const MAX_DIFF_FILES = 20;
+const MAX_DIFF_RESPONSE_BYTES = 64 * 1024;
 
 interface JsonRpcResponse {
   readonly jsonrpc: "2.0";
@@ -47,7 +56,7 @@ const WORKSPACE_PROP = {
   workspace: {
     type: "string",
     description:
-      "Optional absolute path to the project directory. Defaults to the current working directory.",
+      "Optional absolute path to the project directory (must stay within the allowed workspace root). Defaults to the current working directory.",
   },
 };
 
@@ -55,10 +64,23 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "timer_travel_list",
     description:
-      "Show the current live workspace status (VERSION ACTUAL), all saved Timer Travel snapshots, disk usage, and maxSnapshots limit.",
+      "Show Timer Travel workspace configuration and paginated saved snapshots without scanning the full workspace.",
     inputSchema: {
       type: "object",
-      properties: { ...WORKSPACE_PROP },
+      properties: {
+        ...WORKSPACE_PROP,
+        limit: {
+          type: "number",
+          minimum: 1,
+          maximum: MAX_LIST_LIMIT,
+          description: `Maximum number of snapshots to return (default ${DEFAULT_LIST_LIMIT}, max ${MAX_LIST_LIMIT}).`,
+        },
+        offset: {
+          type: "number",
+          minimum: 0,
+          description: "Number of most-recent snapshots to skip for pagination (default 0).",
+        },
+      },
       additionalProperties: false,
     },
   },
@@ -72,6 +94,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         ...WORKSPACE_PROP,
         label: {
           type: "string",
+          maxLength: MAX_LABEL_LENGTH,
           description: "Short human-readable note identifying this checkpoint.",
         },
         force: {
@@ -140,6 +163,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         ...WORKSPACE_PROP,
         maxSnapshots: {
           type: "number",
+          minimum: MIN_SNAPSHOTS,
+          maximum: MAX_SNAPSHOTS,
           description: `Maximum number of snapshots to retain (${MIN_SNAPSHOTS}-${MAX_SNAPSHOTS}).`,
         },
         autoCapture: {
@@ -156,6 +181,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         maxFileSizeMB: {
           type: "number",
+          minimum: MIN_FILE_SIZE_MB,
+          maximum: MAX_FILE_SIZE_MB,
           description: `Skip individual files larger than this size (${MIN_FILE_SIZE_MB}-${MAX_FILE_SIZE_MB} MB).`,
         },
         respectGitignore: {
@@ -164,7 +191,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         ignore: {
           type: "array",
-          items: { type: "string" },
+          maxItems: MAX_IGNORE_PATTERNS,
+          items: { type: "string", maxLength: MAX_IGNORE_PATTERN_LENGTH },
           description: "Additional ignore patterns (e.g. ['*.log', 'tmp/']).",
         },
       },
@@ -218,25 +246,185 @@ const MCP_PROMPTS = [
   },
 ] as const;
 
+function canonicalizeExistingDir(rawPath: string): string | null {
+  if (!rawPath || rawPath.includes("\0")) return null;
+  try {
+    const resolved = path.resolve(rawPath);
+    const info = statSync(resolved);
+    if (!info.isDirectory()) return null;
+    return typeof realpathSync.native === "function"
+      ? realpathSync.native(resolved)
+      : realpathSync(resolved);
+  } catch {
+    return null;
+  }
+}
+
+function isFilesystemRoot(canonicalPath: string): boolean {
+  return path.parse(canonicalPath).root === canonicalPath;
+}
+
+function normalizeForCompare(p: string): string {
+  return process.platform === "win32" ? p.toLowerCase() : p;
+}
+
+function isSamePath(a: string, b: string): boolean {
+  return normalizeForCompare(a) === normalizeForCompare(b);
+}
+
+function isSameOrSubdir(parent: string, child: string): boolean {
+  const rel = path.relative(normalizeForCompare(parent), normalizeForCompare(child));
+  return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
+}
+
+function getExplicitAllowedRoots(): string[] {
+  const raw = process.env.TIMER_TRAVEL_ALLOWED_ROOTS;
+  if (!raw) return [];
+  const roots: string[] = [];
+  for (const part of raw.split(path.delimiter)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const canonical = canonicalizeExistingDir(trimmed);
+    if (canonical && !isFilesystemRoot(canonical)) {
+      roots.push(canonical);
+    }
+  }
+  return roots;
+}
+
+function resolveAllowedWorkspace(
+  args?: Record<string, unknown>,
+  defaultWorkspace?: string,
+): string {
+  const rawDefault = defaultWorkspace || process.env.TIMER_TRAVEL_CWD || process.cwd();
+  const canonicalDefault = canonicalizeExistingDir(rawDefault);
+  if (!canonicalDefault) {
+    throw new Error(`El directorio base de workspace no existe o no es un directorio válido: ${rawDefault}`);
+  }
+  if (isFilesystemRoot(canonicalDefault)) {
+    throw new Error("No se permite usar la raíz del sistema de archivos como workspace.");
+  }
+
+  const explicitRoots = getExplicitAllowedRoots();
+  const allowedRoots = [canonicalDefault, ...explicitRoots];
+
+  const hasWorkspaceArg = args !== undefined && Object.hasOwn(args, "workspace") && args.workspace !== undefined;
+  if (!hasWorkspaceArg) {
+    return canonicalDefault;
+  }
+
+  if (typeof args.workspace !== "string") {
+    throw new Error("El parámetro 'workspace' debe ser una cadena de texto.");
+  }
+
+  const trimmed = args.workspace.trim();
+  if (!trimmed) {
+    return canonicalDefault;
+  }
+  if (trimmed.includes("\0")) {
+    throw new Error("Ruta de workspace inválida.");
+  }
+
+  const candidate = path.resolve(canonicalDefault, trimmed);
+  const canonicalTarget = canonicalizeExistingDir(candidate);
+  if (!canonicalTarget) {
+    throw new Error(`El workspace solicitado no existe o no es un directorio válido: ${trimmed}`);
+  }
+  if (isFilesystemRoot(canonicalTarget)) {
+    throw new Error("Acceso denegado: no se permite usar la raíz del sistema de archivos como workspace.");
+  }
+
+  const homeCanonical = canonicalizeExistingDir(os.homedir());
+  if (
+    homeCanonical &&
+    isSamePath(canonicalTarget, homeCanonical) &&
+    !isSamePath(canonicalDefault, homeCanonical) &&
+    !explicitRoots.some((root) => isSamePath(root, homeCanonical))
+  ) {
+    throw new Error("Acceso denegado: no se permite usar el directorio HOME directamente como workspace.");
+  }
+
+  const isAllowed = allowedRoots.some((root) => isSameOrSubdir(root, canonicalTarget));
+  if (!isAllowed) {
+    throw new Error(
+      `Acceso denegado: el workspace "${trimmed}" está fuera de los directorios permitidos.`,
+    );
+  }
+
+  return canonicalTarget;
+}
+
 function getEngine(args?: Record<string, unknown>, defaultWorkspace?: string): SnapshotEngine {
-  const workspace =
-    typeof args?.workspace === "string" && args.workspace.trim()
-      ? path.resolve(args.workspace.trim())
-      : defaultWorkspace || process.env.TIMER_TRAVEL_CWD || process.cwd();
+  const workspace = resolveAllowedWorkspace(args, defaultWorkspace);
   return new SnapshotEngine({ workspaceDir: workspace });
 }
 
-async function resolveSnapshotId(engine: SnapshotEngine, ref: string): Promise<string> {
-  const status = await engine.getStatus();
-  const clean = ref.trim();
-  const seqMatch = clean.match(/^#?(\d+)$/);
-  const found = seqMatch
-    ? status.snapshots.find((s) => s.seq === Number(seqMatch[1]))
-    : status.snapshots.find((s) => s.id === clean || s.id.startsWith(clean));
-  if (!found) {
-    throw new Error(`No se encontró ningún snapshot con referencia "${ref}".`);
+function clampPaginationNumber(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
+
+function formatDiffBounded(
+  baseLabel: string,
+  targetLabel: string,
+  counts: { readonly added: number; readonly modified: number; readonly deleted: number; readonly total: number },
+  files: ReadonlyArray<{ readonly status: string; readonly path: string; readonly preview?: string }>,
+): string {
+  const safeBase = sanitizeTerminalText(baseLabel);
+  const safeTarget = sanitizeTerminalText(targetLabel);
+  const header = [
+    `Base:   ${safeBase}`,
+    `Actual: ${safeTarget}`,
+    `Resumen: ${formatDiffBadge({ ...counts, sampleFiles: [] })} (${counts.total} archivo(s))`,
+    "",
+  ].join("\n");
+
+  const truncationSuffix = "\n... (diff truncado por límite de tamaño)";
+  const maxBodyBytes = MAX_DIFF_RESPONSE_BYTES - Buffer.byteLength(truncationSuffix, "utf8");
+  const out: string[] = [header];
+  let currentBytes = Buffer.byteLength(header, "utf8");
+  let byteTruncated = false;
+
+  const displayed = files.slice(0, MAX_DIFF_FILES);
+  for (const f of displayed) {
+    const safePath = sanitizeTerminalText(f.path);
+    const safePreview = f.preview ? sanitizeTerminalText(f.preview) : "";
+    const entryLines = [`[${f.status.toUpperCase()}] ${safePath}`];
+    if (safePreview) entryLines.push(safePreview);
+    entryLines.push("");
+    const entryText = entryLines.join("\n") + "\n";
+    const entryBytes = Buffer.byteLength(entryText, "utf8");
+
+    if (currentBytes + entryBytes > maxBodyBytes) {
+      const remainingBytes = maxBodyBytes - currentBytes;
+      if (remainingBytes > 64) {
+        const sliced = Buffer.from(entryText, "utf8").subarray(0, remainingBytes).toString("utf8");
+        out.push(sliced);
+      }
+      byteTruncated = true;
+      break;
+    }
+
+    out.push(entryText);
+    currentBytes += entryBytes;
   }
-  return found.id;
+
+  if (!byteTruncated && counts.total > displayed.length) {
+    const moreNotice = `... y ${counts.total - displayed.length} archivo(s) más.`;
+    if (currentBytes + Buffer.byteLength(moreNotice, "utf8") <= maxBodyBytes) {
+      out.push(moreNotice);
+    } else {
+      byteTruncated = true;
+    }
+  }
+
+  const body = out.join("").trimEnd();
+  return byteTruncated ? `${body}${truncationSuffix}` : body;
 }
 
 export async function executeMcpTool(
@@ -249,43 +437,73 @@ export async function executeMcpTool(
 
     switch (name) {
       case "timer_travel_list": {
-        const status = await engine.getStatus();
-        const liveState = status.liveDirty
-          ? `MODIFICADA (${formatDiffBadge(status.liveChanges)})`
-          : status.activeSnapshotSeq
-            ? `sincronizada con #${status.activeSnapshotSeq}`
-            : "sin snapshots aún";
+        const limit = clampPaginationNumber(args.limit, DEFAULT_LIST_LIMIT, 1, MAX_LIST_LIMIT);
+        const offset = clampPaginationNumber(args.offset, 0, 0, Number.MAX_SAFE_INTEGER);
 
-        const skippedNote =
-          status.skippedLargeFiles > 0
-            ? `\nAviso: ${status.skippedLargeFiles} archivo(s) > ${status.config.maxFileSizeMB} MB omitido(s).`
-            : "";
+        const [meta, page] = await Promise.all([
+          engine.getMetadataStatus(),
+          engine.listSnapshots({ limit, offset }),
+        ]);
+
+        const activeSnap =
+          (meta.activeSnapshotId
+            ? meta.snapshots.find((s) => s.id === meta.activeSnapshotId)
+            : null) ??
+          meta.snapshots[0] ??
+          null;
+
+        const activeState = activeSnap
+          ? `#${activeSnap.seq} ("${sanitizeTerminalText(activeSnap.label)}")`
+          : "sin snapshots aún";
 
         const header = [
-          `⏱ Timer Travel — ${status.workspaceDir}`,
-          `Capacidad: ${status.stats.snapshotCount}/${status.config.maxSnapshots} snapshots | Disco: ${formatBytes(status.stats.diskBytes)} (${status.stats.blobCount} blobs únicos)`,
-          `Auto-captura: ${status.config.autoCapture ? "ACTIVA" : "PAUSADA"} | Respaldo antes de rebobinar: ${status.config.saveBeforeRewind ? "ON" : "OFF"}`,
-          `● VERSIÓN ACTUAL: ${liveState}${skippedNote}`,
+          `⏱ Timer Travel — ${sanitizeTerminalText(meta.workspaceDir)}`,
+          `Capacidad: ${page.total}/${meta.config.maxSnapshots} snapshots`,
+          `Auto-captura: ${meta.config.autoCapture ? "ACTIVA" : "PAUSADA"} | Respaldo antes de rebobinar: ${meta.config.saveBeforeRewind ? "ON" : "OFF"}`,
+          `● VERSIÓN ACTUAL: ${activeState}`,
         ].join("\n");
 
-        if (status.snapshots.length === 0) {
+        if (page.total === 0) {
           return {
             text: `${header}\n\nNo hay snapshots guardados todavía. Usa timer_travel_snapshot para guardar uno.`,
           };
         }
 
-        const lines = status.snapshots.map((s) => {
-          const marker = s.id === status.activeSnapshotId ? "▶" : " ";
-          return `${marker} #${s.seq} [${formatTriggerBadge(s.trigger)}] ${formatClockTime(s.createdAt)} (${formatRelativeTime(s.createdAt)}) | ${s.label} | ${s.fileCount} archivos (${formatDiffBadge(s.diffFromPrevious)}) [id: ${s.id}]`;
+        if (page.snapshots.length === 0) {
+          return {
+            text: `${header}\n\nNo hay snapshots en este rango (offset=${offset}, total=${page.total}).`,
+          };
+        }
+
+        const lines = page.snapshots.map((s) => {
+          const marker = s.id === page.activeSnapshotId ? "▶" : " ";
+          const safeLabel = sanitizeTerminalText(s.label);
+          return `${marker} #${s.seq} [${formatTriggerBadge(s.trigger)}] ${formatClockTime(s.createdAt)} (${formatRelativeTime(s.createdAt)}) | ${safeLabel} | ${s.fileCount} archivos (${formatDiffBadge(s.diffFromPrevious)}) [id: ${s.id}]`;
         });
-        return { text: `${header}\n\nHistorial (más recientes primero):\n${lines.join("\n")}` };
+
+        const rangeStart = offset + 1;
+        const rangeEnd = offset + page.snapshots.length;
+        const remaining = page.total - rangeEnd;
+        const footer =
+          remaining > 0
+            ? `\n... y ${remaining} snapshot(s) más (usa offset=${rangeEnd}, limit=${limit} para ver los siguientes).`
+            : "";
+
+        return {
+          text: `${header}\n\nHistorial (mostrando ${rangeStart}-${rangeEnd} de ${page.total}, más recientes primero):\n${lines.join("\n")}${footer}`,
+        };
       }
 
       case "timer_travel_snapshot": {
-        const label =
+        const rawLabel =
           typeof args.label === "string" && args.label.trim()
             ? args.label.trim()
             : "Checkpoint manual";
+        const label =
+          redactSensitiveText(sanitizeTerminalText(rawLabel))
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, MAX_LABEL_LENGTH) || "Checkpoint manual";
         const force = typeof args.force === "boolean" ? args.force : true;
         const res = await engine.capture({
           label,
@@ -301,45 +519,38 @@ export async function executeMcpTool(
             ? ` (${res.evictedCount} snapshot(s) antiguos rotados por límite)`
             : "";
         return {
-          text: `Snapshot #${res.snapshot.seq} guardado: "${res.snapshot.label}" (${res.snapshot.fileCount} archivos, ${formatBytes(res.snapshot.totalBytes)})${rotated}.`,
+          text: `Snapshot #${res.snapshot.seq} guardado: "${sanitizeTerminalText(res.snapshot.label)}" (${res.snapshot.fileCount} archivos, ${formatBytes(res.snapshot.totalBytes)})${rotated}.`,
         };
       }
 
       case "timer_travel_diff": {
-        const ref = typeof args.snapshot === "string" ? args.snapshot : "";
+        const ref = typeof args.snapshot === "string" ? args.snapshot.trim() : "";
         if (!ref) throw new Error("Debes especificar el parámetro 'snapshot' (ej: '#2').");
-        const id = await resolveSnapshotId(engine, ref);
-        const report = await engine.diffAgainstLive(id);
+        const snap = await engine.resolveSnapshotRef(ref);
+        const report = await engine.diffAgainstLive(snap.id);
         if (report.counts.total === 0) {
-          return { text: `Sin diferencias entre ${report.baseLabel} y ${report.targetLabel}.` };
+          return {
+            text: `Sin diferencias entre ${sanitizeTerminalText(report.baseLabel)} y ${sanitizeTerminalText(report.targetLabel)}.`,
+          };
         }
-        const parts = [
-          `Base:   ${report.baseLabel}`,
-          `Actual: ${report.targetLabel}`,
-          `Resumen: ${formatDiffBadge(report.counts)} (${report.counts.total} archivo(s))`,
-          "",
-        ];
-        for (const f of report.files.slice(0, 20)) {
-          parts.push(`[${f.status.toUpperCase()}] ${f.path}`);
-          if (f.preview) parts.push(f.preview);
-          parts.push("");
-        }
-        return { text: parts.join("\n").trim() };
+        return {
+          text: formatDiffBounded(report.baseLabel, report.targetLabel, report.counts, report.files),
+        };
       }
 
       case "timer_travel_restore": {
-        const ref = typeof args.snapshot === "string" ? args.snapshot : "";
+        const ref = typeof args.snapshot === "string" ? args.snapshot.trim() : "";
         if (!ref) throw new Error("Debes especificar el parámetro 'snapshot' (ej: '#2').");
-        const id = await resolveSnapshotId(engine, ref);
-        const res = await engine.restore(id, {
+        const snap = await engine.resolveSnapshotRef(ref);
+        const res = await engine.restore(snap.id, {
           skipSafetySnapshot:
             typeof args.skipSafetySnapshot === "boolean" ? args.skipSafetySnapshot : false,
         });
         const safety = res.safetySnapshot
-          ? `\nRespaldo automático guardado: #${res.safetySnapshot.seq} ("${res.safetySnapshot.label}")`
+          ? `\nRespaldo automático guardado: #${res.safetySnapshot.seq} ("${sanitizeTerminalText(res.safetySnapshot.label)}")`
           : "";
         return {
-          text: `Rebobinado a #${res.targetSnapshot.seq} ("${res.targetSnapshot.label}"): ${res.restoredCount} restaurados, ${res.createdCount} recreados, ${res.deletedCount} eliminados, ${res.unchangedCount} sin cambios.${safety}\nGit no fue modificado.`,
+          text: `Rebobinado a #${res.targetSnapshot.seq} ("${sanitizeTerminalText(res.targetSnapshot.label)}"): ${res.restoredCount} restaurados, ${res.createdCount} recreados, ${res.deletedCount} eliminados, ${res.unchangedCount} sin cambios.${safety}\nGit no fue modificado.`,
         };
       }
 
@@ -349,50 +560,84 @@ export async function executeMcpTool(
           ? ` (respaldo automático #${res.safetySnapshot.seq} guardado)`
           : "";
         return {
-          text: `Rebobinado a #${res.targetSnapshot.seq} ("${res.targetSnapshot.label}"): ${res.restoredCount} restaurados, ${res.createdCount} recreados, ${res.deletedCount} eliminados${safety}.`,
+          text: `Rebobinado a #${res.targetSnapshot.seq} ("${sanitizeTerminalText(res.targetSnapshot.label)}"): ${res.restoredCount} restaurados, ${res.createdCount} recreados, ${res.deletedCount} eliminados${safety}.`,
         };
       }
 
       case "timer_travel_config": {
+        const sanitizedIgnore = Array.isArray(args.ignore)
+          ? args.ignore
+              .filter((v): v is string => typeof v === "string")
+              .map((v) => v.trim().slice(0, MAX_IGNORE_PATTERN_LENGTH))
+              .filter(Boolean)
+              .slice(0, MAX_IGNORE_PATTERNS)
+          : undefined;
+
         const patch: TimerTravelConfigPatch = {
-          maxSnapshots: typeof args.maxSnapshots === "number" ? args.maxSnapshots : undefined,
+          maxSnapshots:
+            typeof args.maxSnapshots === "number" && Number.isFinite(args.maxSnapshots)
+              ? args.maxSnapshots
+              : undefined,
           autoCapture: typeof args.autoCapture === "boolean" ? args.autoCapture : undefined,
           captureBeforePrompt:
             typeof args.captureBeforePrompt === "boolean" ? args.captureBeforePrompt : undefined,
           saveBeforeRewind:
             typeof args.saveBeforeRewind === "boolean" ? args.saveBeforeRewind : undefined,
-          maxFileSizeMB: typeof args.maxFileSizeMB === "number" ? args.maxFileSizeMB : undefined,
+          maxFileSizeMB:
+            typeof args.maxFileSizeMB === "number" && Number.isFinite(args.maxFileSizeMB)
+              ? args.maxFileSizeMB
+              : undefined,
           respectGitignore:
             typeof args.respectGitignore === "boolean" ? args.respectGitignore : undefined,
-          ignore: Array.isArray(args.ignore)
-            ? args.ignore.filter((v): v is string => typeof v === "string")
-            : undefined,
+          ignore: sanitizedIgnore,
         };
 
         const hasChanges = Object.values(patch).some((v) => v !== undefined);
         if (hasChanges) {
           const updated = await engine.updateConfig(patch);
-          const status = await engine.getStatus();
+          const meta = await engine.getMetadataStatus();
           return {
-            text: `Configuración actualizada${updated.evictedCount > 0 ? ` (${updated.evictedCount} snapshot(s) antiguos rotados)` : ""}:\n${JSON.stringify({ config: updated.config, stats: status.stats }, null, 2)}`,
+            text: `Configuración actualizada${updated.evictedCount > 0 ? ` (${updated.evictedCount} snapshot(s) antiguos rotados)` : ""}:\n${JSON.stringify(
+              {
+                config: updated.config,
+                stats: {
+                  snapshotCount: meta.snapshots.length,
+                  maxSnapshots: updated.config.maxSnapshots,
+                  storageDir: meta.storageDir,
+                },
+              },
+              null,
+              2,
+            )}`,
           };
         }
 
-        const status = await engine.getStatus();
+        const meta = await engine.getMetadataStatus();
         return {
-          text: JSON.stringify({ config: status.config, stats: status.stats }, null, 2),
+          text: JSON.stringify(
+            {
+              config: meta.config,
+              stats: {
+                snapshotCount: meta.snapshots.length,
+                maxSnapshots: meta.config.maxSnapshots,
+                storageDir: meta.storageDir,
+              },
+            },
+            null,
+            2,
+          ),
         };
       }
 
       case "timer_travel_delete": {
-        const ref = typeof args.snapshot === "string" ? args.snapshot : "";
+        const ref = typeof args.snapshot === "string" ? args.snapshot.trim() : "";
         if (!ref) throw new Error("Debes especificar el parámetro 'snapshot'.");
-        const id = await resolveSnapshotId(engine, ref);
-        const res = await engine.deleteSnapshot(id);
+        const snap = await engine.resolveSnapshotRef(ref);
+        const res = await engine.deleteSnapshot(snap.id);
         return {
           text: res.deleted
-            ? `Snapshot "${ref}" eliminado del historial de Timer Travel.`
-            : `No se pudo eliminar "${ref}".`,
+            ? `Snapshot "${sanitizeTerminalText(ref)}" (#${snap.seq}) eliminado del historial de Timer Travel.`
+            : `No se pudo eliminar "${sanitizeTerminalText(ref)}".`,
         };
       }
 
@@ -404,32 +649,81 @@ export async function executeMcpTool(
       }
 
       default:
-        return { text: `Herramienta desconocida: ${name}`, isError: true };
+        return { text: `Herramienta desconocida: ${sanitizeTerminalText(name)}`, isError: true };
     }
   } catch (err) {
+    const message =
+      err instanceof SnapshotEngineError || err instanceof Error ? err.message : String(err);
     return {
-      text: err instanceof Error ? err.message : String(err),
+      text: sanitizeTerminalText(message),
       isError: true,
     };
   }
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isValidJsonRpcId(value: unknown): value is string | number | null {
+  return (
+    value === null ||
+    typeof value === "string" ||
+    (typeof value === "number" && Number.isFinite(value))
+  );
+}
+
 export async function handleMcpRequest(
-  req: JsonRpcRequest,
+  rawReq: unknown,
   defaultWorkspace?: string,
 ): Promise<JsonRpcResponse | null> {
-  const id = req.id ?? null;
+  if (!isPlainObject(rawReq)) {
+    return {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid Request" },
+    };
+  }
 
-  // Notifications have no id and expect no response
-  if (req.id === undefined && req.method.startsWith("notifications/")) {
+  const hasId = Object.hasOwn(rawReq, "id") && rawReq.id !== undefined;
+  if (hasId && !isValidJsonRpcId(rawReq.id)) {
+    return {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid Request: id must be string, number, or null" },
+    };
+  }
+
+  const id = (hasId ? rawReq.id : null) as string | number | null;
+  const method = rawReq.method;
+
+  if (typeof method !== "string" || !method.trim()) {
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32600, message: "Invalid Request: method must be a non-empty string" },
+    };
+  }
+
+  // JSON-RPC 2.0: Notifications have no id and MUST NOT receive a response
+  if (!hasId) {
     return null;
   }
 
-  switch (req.method) {
+  if (rawReq.params !== undefined && !isPlainObject(rawReq.params)) {
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32602, message: "Invalid params: expected an object" },
+    };
+  }
+  const params = rawReq.params;
+
+  switch (method) {
     case "initialize": {
       const requestedVersion =
-        typeof req.params?.protocolVersion === "string"
-          ? req.params.protocolVersion
+        typeof params?.protocolVersion === "string"
+          ? params.protocolVersion
           : DEFAULT_PROTOCOL_VERSION;
       return {
         jsonrpc: "2.0",
@@ -455,11 +749,23 @@ export async function handleMcpRequest(
       return { jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } };
 
     case "tools/call": {
-      const toolName = typeof req.params?.name === "string" ? req.params.name : "";
-      const toolArgs =
-        req.params?.arguments && typeof req.params.arguments === "object"
-          ? (req.params.arguments as Record<string, unknown>)
-          : {};
+      const toolName = typeof params?.name === "string" ? params.name : "";
+      if (!toolName) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "Invalid params: tool name must be a non-empty string" },
+        };
+      }
+      const rawArguments = params?.arguments;
+      if (rawArguments !== undefined && !isPlainObject(rawArguments)) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "Invalid params: arguments must be a JSON object" },
+        };
+      }
+      const toolArgs = rawArguments ?? {};
       const res = await executeMcpTool(toolName, toolArgs, defaultWorkspace);
       return {
         jsonrpc: "2.0",
@@ -475,7 +781,7 @@ export async function handleMcpRequest(
       return { jsonrpc: "2.0", id, result: { prompts: MCP_PROMPTS } };
 
     case "prompts/get": {
-      const promptName = typeof req.params?.name === "string" ? req.params.name : "";
+      const promptName = typeof params?.name === "string" ? params.name : "";
       if (promptName === "timer-travel") {
         return {
           jsonrpc: "2.0",
@@ -533,40 +839,75 @@ export async function handleMcpRequest(
       return {
         jsonrpc: "2.0",
         id,
-        error: { code: -32602, message: `Prompt desconocido: ${promptName}` },
+        error: { code: -32602, message: `Prompt desconocido: ${sanitizeTerminalText(promptName)}` },
       };
     }
 
     default:
-      if (req.id === undefined) return null;
       return {
         jsonrpc: "2.0",
         id,
-        error: { code: -32601, message: `Método no soportado: ${req.method}` },
+        error: { code: -32601, message: `Método no soportado: ${sanitizeTerminalText(method)}` },
       };
   }
 }
 
 export function startMcpStdioServer(defaultWorkspace?: string): void {
-  let buffer = Buffer.alloc(0);
+  let chunks: Buffer[] = [];
+  let totalBytes = 0;
   let useContentLengthFraming = false;
+  let expectedBodyBytes: number | null = null;
+  let discardBodyBytes = 0;
+  let discardingLine = false;
+  let closed = false;
+  let pendingCount = 0;
+  let stdinPaused = false;
+  let processing: Promise<void> = Promise.resolve();
+
+  function coalesce(): Buffer {
+    if (chunks.length === 0) return Buffer.alloc(0);
+    if (chunks.length === 1) return chunks[0]!;
+    const merged = Buffer.concat(chunks, totalBytes);
+    chunks = [merged];
+    return merged;
+  }
+
+  function setRemaining(tail: Buffer): void {
+    if (tail.length === 0) {
+      chunks = [];
+      totalBytes = 0;
+    } else {
+      // Copy remaining tail into a fresh Buffer so large slabs are never pinned
+      const copy = Buffer.from(tail);
+      chunks = [copy];
+      totalBytes = copy.length;
+    }
+  }
 
   function writeMessage(msg: JsonRpcResponse): void {
+    if (closed || process.stdout.destroyed || !process.stdout.writable) return;
     const json = JSON.stringify(msg);
-    if (useContentLengthFraming) {
-      const byteLen = Buffer.byteLength(json, "utf8");
-      process.stdout.write(`Content-Length: ${byteLen}\r\n\r\n${json}`);
-    } else {
-      process.stdout.write(`${json}\n`);
+    try {
+      if (useContentLengthFraming) {
+        const byteLen = Buffer.byteLength(json, "utf8");
+        process.stdout.write(`Content-Length: ${byteLen}\r\n\r\n${json}`);
+      } else {
+        process.stdout.write(`${json}\n`);
+      }
+    } catch {
+      closed = true;
+      process.stdin.pause();
     }
   }
 
   async function processJsonLine(text: string): Promise<void> {
+    if (closed) return;
     const trimmed = text.trim();
     if (!trimmed) return;
-    let parsed: JsonRpcRequest;
+
+    let parsed: unknown;
     try {
-      parsed = JSON.parse(trimmed) as JsonRpcRequest;
+      parsed = JSON.parse(trimmed) as unknown;
     } catch {
       writeMessage({
         jsonrpc: "2.0",
@@ -576,68 +917,323 @@ export function startMcpStdioServer(defaultWorkspace?: string): void {
       return;
     }
 
-    const response = await handleMcpRequest(parsed, defaultWorkspace);
-    if (response) {
-      writeMessage(response);
+    try {
+      const response = await handleMcpRequest(parsed, defaultWorkspace);
+      if (response) {
+        writeMessage(response);
+      }
+    } catch (err) {
+      const id =
+        isPlainObject(parsed) && Object.hasOwn(parsed, "id") && isValidJsonRpcId(parsed.id)
+          ? parsed.id
+          : null;
+      writeMessage({
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32603,
+          message: err instanceof Error ? err.message : "Internal error",
+        },
+      });
     }
   }
 
-  let processing: Promise<void> = Promise.resolve();
+  function enqueueResponse(msg: JsonRpcResponse): void {
+    processing = processing
+      .then(() => {
+        writeMessage(msg);
+      })
+      .catch(() => {});
+  }
+
+  function enqueueMessage(body: string): void {
+    pendingCount++;
+    if (pendingCount >= MAX_PENDING_REQUESTS && !stdinPaused) {
+      stdinPaused = true;
+      process.stdin.pause();
+    }
+    processing = processing
+      .then(() => processJsonLine(body))
+      .catch(() => {})
+      .finally(() => {
+        pendingCount = Math.max(0, pendingCount - 1);
+        if (stdinPaused && pendingCount < MAX_PENDING_REQUESTS / 2 && !closed) {
+          stdinPaused = false;
+          process.stdin.resume();
+        }
+      });
+  }
 
   function drainBuffer(): void {
-    while (buffer.length > 0) {
-      // Skip leading whitespace/newlines before checking framing
-      let offset = 0;
-      while (offset < buffer.length && (buffer[offset] === 0x0d || buffer[offset] === 0x0a)) {
-        offset++;
-      }
-      if (offset > 0) {
-        buffer = buffer.subarray(offset);
-      }
-      if (buffer.length === 0) return;
+    if (totalBytes === 0) return;
+    const buf = coalesce();
+    let cursor = 0;
 
-      // Detect Content-Length header framing (LSP-style)
-      const headPreview = buffer.subarray(0, Math.min(buffer.length, 32)).toString("ascii");
-      if (/^content-length:/i.test(headPreview)) {
+    while (cursor < buf.length && !closed) {
+      // 1. Waiting for exact Content-Length body bytes
+      if (expectedBodyBytes !== null) {
+        const avail = buf.length - cursor;
+        if (avail < expectedBodyBytes) {
+          break;
+        }
+        const body = buf.subarray(cursor, cursor + expectedBodyBytes).toString("utf8");
+        cursor += expectedBodyBytes;
+        expectedBodyBytes = null;
+        enqueueMessage(body);
+        continue;
+      }
+
+      // 2. Skip leading CR / LF between messages
+      while (cursor < buf.length && (buf[cursor] === 0x0d || buf[cursor] === 0x0a)) {
+        cursor++;
+      }
+      if (cursor >= buf.length) break;
+
+      // 3. Check for newline boundary
+      const nlIdx = buf.indexOf(0x0a, cursor);
+      if (nlIdx === -1) {
+        const partialLen = buf.length - cursor;
+        const preview = buf.subarray(cursor, Math.min(buf.length, cursor + 32)).toString("ascii");
+        const looksLikeHeader =
+          useContentLengthFraming || /^(?:content-length|content-type)\s*:/i.test(preview);
+        if (looksLikeHeader && partialLen > MAX_MCP_HEADER_BYTES) {
+          enqueueResponse({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "Header too large" },
+          });
+          cursor = buf.length;
+          discardingLine = true;
+          break;
+        }
+        if (partialLen > MAX_MCP_MESSAGE_BYTES) {
+          enqueueResponse({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "Message exceeds maximum allowed size" },
+          });
+          cursor = buf.length;
+          discardingLine = true;
+          break;
+        }
+        break;
+      }
+
+      const firstLine = buf.subarray(cursor, nlIdx).toString("ascii").trim();
+      const isHeaderFrame =
+        /^(?:content-length|content-type)\s*:/i.test(firstLine) ||
+        (useContentLengthFraming && /^[A-Za-z][A-Za-z0-9-]*\s*:/.test(firstLine));
+
+      if (isHeaderFrame) {
         useContentLengthFraming = true;
-        const headerEnd = buffer.indexOf("\r\n\r\n");
-        if (headerEnd === -1) return;
-        const headerStr = buffer.subarray(0, headerEnd).toString("ascii");
-        const match = headerStr.match(/content-length:\s*(\d+)/i);
-        if (!match) {
-          buffer = buffer.subarray(headerEnd + 4);
+
+        const crlfEnd = buf.indexOf("\r\n\r\n", cursor);
+        const lfEnd = buf.indexOf("\n\n", cursor);
+        let headerEnd = -1;
+        let sepLen = 0;
+        if (crlfEnd !== -1 && (lfEnd === -1 || crlfEnd <= lfEnd)) {
+          headerEnd = crlfEnd;
+          sepLen = 4;
+        } else if (lfEnd !== -1) {
+          headerEnd = lfEnd;
+          sepLen = 2;
+        }
+
+        if (headerEnd === -1) {
+          if (buf.length - cursor > MAX_MCP_HEADER_BYTES) {
+            enqueueResponse({
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32600, message: "Header too large" },
+            });
+            cursor = buf.length;
+            discardingLine = true;
+            break;
+          }
+          break;
+        }
+
+        if (headerEnd - cursor > MAX_MCP_HEADER_BYTES) {
+          enqueueResponse({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "Header too large" },
+          });
+          cursor = headerEnd + sepLen;
           continue;
         }
-        const len = Number.parseInt(match[1]!, 10);
-        const bodyStart = headerEnd + 4;
-        if (buffer.length < bodyStart + len) return;
-        const body = buffer.subarray(bodyStart, bodyStart + len).toString("utf8");
-        buffer = buffer.subarray(bodyStart + len);
-        processing = processing.then(() => processJsonLine(body));
+
+        const headerBlock = buf.subarray(cursor, headerEnd).toString("ascii");
+        cursor = headerEnd + sepLen;
+
+        let contentLength: number | null = null;
+        let invalidContentLength = false;
+        for (const rawHeaderLine of headerBlock.split(/\r?\n/)) {
+          const match = /^content-length\s*:\s*(.*)$/i.exec(rawHeaderLine.trim());
+          if (match) {
+            const valStr = match[1]!.trim();
+            if (!/^\d+$/.test(valStr)) {
+              invalidContentLength = true;
+              break;
+            }
+            const parsedLen = Number(valStr);
+            if (!Number.isSafeInteger(parsedLen) || parsedLen < 0) {
+              invalidContentLength = true;
+              break;
+            }
+            contentLength = parsedLen;
+            break;
+          }
+        }
+
+        if (invalidContentLength || contentLength === null) {
+          enqueueResponse({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "Invalid Content-Length header" },
+          });
+          continue;
+        }
+
+        if (contentLength > MAX_MCP_MESSAGE_BYTES) {
+          enqueueResponse({
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32600,
+              message: `Message size ${contentLength} exceeds limit of ${MAX_MCP_MESSAGE_BYTES} bytes`,
+            },
+          });
+          const avail = buf.length - cursor;
+          if (avail >= contentLength) {
+            cursor += contentLength;
+          } else {
+            discardBodyBytes = contentLength - avail;
+            cursor = buf.length;
+          }
+          continue;
+        }
+
+        if (contentLength === 0) {
+          continue;
+        }
+
+        expectedBodyBytes = contentLength;
         continue;
       }
 
       // Standard MCP newline-delimited JSON-RPC framing
-      const nlIdx = buffer.indexOf(0x0a);
-      if (nlIdx === -1) return;
-      const line = buffer.subarray(0, nlIdx).toString("utf8");
-      buffer = buffer.subarray(nlIdx + 1);
-      processing = processing.then(() => processJsonLine(line));
+      const lineLen = nlIdx - cursor;
+      if (lineLen > MAX_MCP_MESSAGE_BYTES) {
+        enqueueResponse({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "Message exceeds maximum allowed size" },
+        });
+        cursor = nlIdx + 1;
+        continue;
+      }
+      const line = buf.subarray(cursor, nlIdx).toString("utf8");
+      cursor = nlIdx + 1;
+      enqueueMessage(line);
     }
+
+    setRemaining(buf.subarray(cursor));
   }
 
+  process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED") {
+      closed = true;
+      process.stdin.pause();
+    }
+  });
+
+  process.stdin.on("error", () => {
+    closed = true;
+  });
+
   process.stdin.on("data", (chunk: Buffer | string) => {
-    const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-    buffer = Buffer.concat([buffer, buf]);
+    if (closed) return;
+    let incoming = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+
+    if (discardBodyBytes > 0) {
+      if (incoming.length <= discardBodyBytes) {
+        discardBodyBytes -= incoming.length;
+        return;
+      }
+      incoming = incoming.subarray(discardBodyBytes);
+      discardBodyBytes = 0;
+    }
+
+    if (discardingLine) {
+      const nl = incoming.indexOf(0x0a);
+      if (nl === -1) return;
+      discardingLine = false;
+      incoming = incoming.subarray(nl + 1);
+      if (incoming.length === 0) return;
+    }
+
+    chunks.push(incoming);
+    totalBytes += incoming.length;
+
+    if (expectedBodyBytes !== null && totalBytes < expectedBodyBytes) {
+      return;
+    }
+    if (expectedBodyBytes === null && !incoming.includes(0x0a)) {
+      if (useContentLengthFraming && totalBytes > MAX_MCP_HEADER_BYTES) {
+        drainBuffer();
+        return;
+      }
+      if (totalBytes > MAX_MCP_MESSAGE_BYTES) {
+        enqueueResponse({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "Message exceeds maximum allowed size" },
+        });
+        chunks = [];
+        totalBytes = 0;
+        discardingLine = true;
+      }
+      return;
+    }
+
     drainBuffer();
+  });
+
+  process.stdin.on("end", () => {
+    if (
+      !closed &&
+      !discardingLine &&
+      discardBodyBytes === 0 &&
+      expectedBodyBytes === null &&
+      totalBytes > 0
+    ) {
+      const tail = coalesce().toString("utf8").trim();
+      chunks = [];
+      totalBytes = 0;
+      if (tail && !/^(?:content-length|content-type)\s*:/i.test(tail)) {
+        enqueueMessage(tail);
+      }
+    }
+    void processing.finally(() => {
+      closed = true;
+    });
   });
 
   process.stdin.resume();
 }
 
-const isMain =
-  process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+function isExecutedDirectly(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    const argvPath = realpathSync(path.resolve(process.argv[1]));
+    const modulePath = realpathSync(fileURLToPath(import.meta.url));
+    return argvPath === modulePath;
+  } catch {
+    return import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+  }
+}
 
-if (isMain) {
+if (isExecutedDirectly()) {
   startMcpStdioServer();
 }
