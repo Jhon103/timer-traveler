@@ -23,7 +23,7 @@ import {
 } from "../../core/index.js";
 
 const SERVER_NAME = "timer-travel";
-const SERVER_VERSION = "0.3.0";
+const SERVER_VERSION = "0.4.0";
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 
 export const MAX_MCP_HEADER_BYTES = 16 * 1024;
