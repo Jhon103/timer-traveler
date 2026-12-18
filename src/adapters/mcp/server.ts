@@ -37,7 +37,7 @@ function resolveServerVersion(): string {
   } catch {
     // Fall back when running outside standard package layout
   }
-  return "0.4.0";
+  return "0.4.1";
 }
 const SERVER_VERSION = resolveServerVersion();
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
