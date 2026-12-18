@@ -18,6 +18,7 @@ import {
   uninstallForHarness,
   upsertTomlMcpBlock,
 } from "../dist/adapters/installer/index.js";
+import { handleMcpRequest } from "../dist/index.js";
 
 async function createSandbox(): Promise<{
   root: string;
@@ -546,6 +547,25 @@ describe("Installer Hardening", () => {
       assert.match(ci, /uses:\s*actions\/checkout@[0-9a-f]{40}\b/);
       assert.match(ci, /uses:\s*actions\/setup-node@[0-9a-f]{40}\b/);
       assert.match(ci, /npm ci --ignore-scripts/);
+
+      const pkgFull = JSON.parse(await readFile(path.resolve("package.json"), "utf8")) as {
+        version: string;
+      };
+      const pluginManifest = JSON.parse(
+        await readFile(path.resolve(".claude-plugin/plugin.json"), "utf8"),
+      ) as { version: string };
+      const initResp = await handleMcpRequest({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {},
+      });
+      const serverVersion = (
+        initResp?.result as { serverInfo?: { version?: string } } | undefined
+      )?.serverInfo?.version;
+
+      assert.equal(pluginManifest.version, pkgFull.version);
+      assert.equal(serverVersion, pkgFull.version);
     });
   });
 });

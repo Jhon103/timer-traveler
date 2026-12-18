@@ -9,12 +9,18 @@ export {
   SNAPSHOT_PRESETS,
   atomicWriteFile,
   atomicWriteJson,
+  canonicalizeExistingDir,
   canonicalizeWorkspaceDir,
+  isFilesystemRoot,
+  isSameOrSubdir,
+  isSamePath,
   loadProjectConfig,
   resolveProjectStorageDir,
   resolveStorageRoot,
   sanitizeConfig,
   saveProjectConfig,
+  validateConfigPatch,
+  type ConfigPatchValidationResult,
   type ConfigPreset,
 } from "./config.js";
 export { buildDetailedDiff, compareFileTrees, isBinaryBuffer } from "./diff.js";

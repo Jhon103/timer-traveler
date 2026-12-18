@@ -1,12 +1,16 @@
 #!/usr/bin/env node
-import { realpathSync, statSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   SnapshotEngine,
+  canonicalizeExistingDir,
   extractPromptPreview,
+  isFilesystemRoot,
   isMutatingTool,
+  isSameOrSubdir,
+  isSamePath,
   sanitizeTerminalText,
   summarizeToolTarget,
 } from "../../core/index.js";
@@ -57,36 +61,8 @@ function asNonEmptyString(val: unknown): string | undefined {
   return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
 }
 
-function normalizeForCompare(p: string): string {
-  return process.platform === "win32" ? p.toLowerCase() : p;
-}
-
-function isSamePath(a: string, b: string): boolean {
-  return normalizeForCompare(a) === normalizeForCompare(b);
-}
-
-function isSameOrSubdir(parent: string, child: string): boolean {
-  const rel = path.relative(normalizeForCompare(parent), normalizeForCompare(child));
-  return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
-}
-
-function canonicalizeExistingDir(candidate: unknown): string | null {
-  const raw = asNonEmptyString(candidate);
-  if (!raw || raw.includes("\0")) return null;
-  try {
-    const resolved = path.resolve(raw);
-    const info = statSync(resolved);
-    if (!info.isDirectory()) return null;
-    return typeof realpathSync.native === "function"
-      ? realpathSync.native(resolved)
-      : realpathSync(resolved);
-  } catch {
-    return null;
-  }
-}
-
 function isSafeWorkspaceDir(canonicalDir: string): boolean {
-  if (path.parse(canonicalDir).root === canonicalDir) {
+  if (isFilesystemRoot(canonicalDir)) {
     return false;
   }
   const homeCanonical = canonicalizeExistingDir(os.homedir());
@@ -97,7 +73,9 @@ function isSafeWorkspaceDir(canonicalDir: string): boolean {
 }
 
 function validateSafeWorkspaceCandidate(candidate: unknown): string | null {
-  const canonical = canonicalizeExistingDir(candidate);
+  const raw = asNonEmptyString(candidate);
+  if (!raw) return null;
+  const canonical = canonicalizeExistingDir(raw);
   if (!canonical) return null;
   if (!isSafeWorkspaceDir(canonical)) return null;
   return canonical;

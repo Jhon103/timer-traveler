@@ -96,6 +96,7 @@ const SNAPSHOT_ID_RE = /^[a-zA-Z0-9_-]+$/;
 const MAX_LABEL_LENGTH = 200;
 const FULL_GC_INTERVAL = 25;
 const MAX_BLOB_READ_BYTES = (MAX_FILE_SIZE_MB + 1) * 1024 * 1024;
+const MAX_PREFLIGHT_CACHE_BYTES = 64 * 1024 * 1024;
 
 const EMPTY_DIFF: DiffCounts = {
   added: 0,
@@ -752,8 +753,11 @@ export class SnapshotEngine {
         canReuseCachedHash: (hash) => this.objectStore.hasBlobAsync(hash),
       }));
 
-    // Pre-flight path, symlink, and blob integrity checks BEFORE modifying any workspace file
+    // Pre-flight path, symlink, and blob integrity checks BEFORE modifying any workspace file.
+    // Cache verified buffers up to MAX_PREFLIGHT_CACHE_BYTES so step 3 avoids double gunzip + SHA-256.
     const verifiedHashes = new Set<string>();
+    const preflightBlobCache = new Map<string, Buffer>();
+    let cachedBytes = 0;
     for (const relPath of Object.keys(targetManifest.files)) {
       const targetEntry = targetManifest.files[relPath]!;
       const absPath = this.safeResolveWorkspacePath(relPath);
@@ -763,7 +767,11 @@ export class SnapshotEngine {
       if (!liveEntry || liveEntry.hash !== targetEntry.hash) {
         if (!verifiedHashes.has(targetEntry.hash)) {
           try {
-            await this.objectStore.verifyBlob(targetEntry.hash, MAX_BLOB_READ_BYTES);
+            const buf = await this.objectStore.getBlob(targetEntry.hash, MAX_BLOB_READ_BYTES);
+            if (cachedBytes + buf.length <= MAX_PREFLIGHT_CACHE_BYTES) {
+              preflightBlobCache.set(targetEntry.hash, buf);
+              cachedBytes += buf.length;
+            }
           } catch (err) {
             throw new SnapshotEngineError(
               "CORRUPT_STORE",
@@ -874,7 +882,9 @@ export class SnapshotEngine {
       // Handle empty directory colliding with a target file path
       await this.clearEmptyDirCollision(absPath);
 
-      const content = await this.objectStore.getBlob(targetEntry.hash, MAX_BLOB_READ_BYTES);
+      const content =
+        preflightBlobCache.get(targetEntry.hash) ??
+        (await this.objectStore.getBlob(targetEntry.hash, MAX_BLOB_READ_BYTES));
       const parentDir = path.dirname(absPath);
       await mkdir(parentDir, { recursive: true });
       await this.assertNoSymlinkEscape(parentDir);
