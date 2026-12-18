@@ -2,6 +2,15 @@
 
 All notable changes to `timer-travel` are documented in this file.
 
+## [0.4.1] - 2026-12-17
+
+### Fixed and Improved
+- Hardened lock heartbeat renewal (`renewLease`) to update the verified lockfile descriptor in place (`O_RDWR | O_NOFOLLOW`), closing the TOCTOU window on lock reclamation.
+- Cached pre-flight verified blobs (bounded to 64 MB) during `restore` to avoid double decompression and double SHA-256 hashing.
+- Deduplicated atomic file writing (`atomicWriteFile`), workspace containment helpers, and `validateConfigPatch` into `src/core/`, fixing unhandled `fsync` errors (`EINVAL`/`ENOTSUP`/`EROFS`) in the installer and enforcing strict validation in `timer_travel_config`.
+- Loaded MCP `SERVER_VERSION` dynamically from `package.json` and added automated version-sync test coverage across `package.json`, `.claude-plugin/plugin.json`, and MCP `initialize`.
+- Updated SHA-pinned GitHub Actions (`actions/checkout` v7.0.1, `actions/setup-node` v7.2.0), updated `README.md`, and added `CHANGELOG.md` and `SECURITY.md`.
+
 ## [0.4.0] - 2026-12-14
 
 ### Security and Integrity
