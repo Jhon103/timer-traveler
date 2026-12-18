@@ -130,6 +130,40 @@ describe("Core Hardening: Scanner & Ignore Security/Semantics", () => {
     }
   });
 
+  it("ignores sensitive credential files by default while keeping .env.example and explicit opt-ins", async () => {
+    const sb = await createSandbox();
+    try {
+      await writeFile(path.join(sb.workspace, ".env"), "SECRET=123\n");
+      await writeFile(path.join(sb.workspace, ".env.local"), "TOKEN=abc\n");
+      await writeFile(path.join(sb.workspace, ".env.example"), "SECRET=\n");
+      await writeFile(path.join(sb.workspace, "private.key"), "KEYDATA\n");
+      await writeFile(path.join(sb.workspace, "cert.pem"), "PEMDATA\n");
+      await writeFile(path.join(sb.workspace, "id_rsa"), "SSHKEY\n");
+      await writeFile(path.join(sb.workspace, "app.ts"), "export const a = 1;\n");
+
+      const scannedDefault = await scanWorkspace(sb.workspace, {
+        ...DEFAULT_CONFIG,
+        respectGitignore: false,
+      });
+      assert.equal(Object.hasOwn(scannedDefault.files, ".env"), false);
+      assert.equal(Object.hasOwn(scannedDefault.files, ".env.local"), false);
+      assert.equal(Object.hasOwn(scannedDefault.files, "private.key"), false);
+      assert.equal(Object.hasOwn(scannedDefault.files, "cert.pem"), false);
+      assert.equal(Object.hasOwn(scannedDefault.files, "id_rsa"), false);
+      assert.equal(Object.hasOwn(scannedDefault.files, ".env.example"), true);
+      assert.equal(Object.hasOwn(scannedDefault.files, "app.ts"), true);
+
+      const scannedOptIn = await scanWorkspace(sb.workspace, {
+        ...DEFAULT_CONFIG,
+        respectGitignore: false,
+        ignore: ["!.env"],
+      });
+      assert.equal(Object.hasOwn(scannedOptIn.files, ".env"), true);
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
   it("ignores symlinked .gitignore files without following them (C-11)", async () => {
     if (process.platform === "win32") return;
     const sb = await createSandbox();
