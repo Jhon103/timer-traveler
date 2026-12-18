@@ -362,7 +362,11 @@ describe("MCP Server Security, Framing & Pagination Hardening", () => {
       const meta = await engine.getMetadataStatus();
       assert.ok((meta.snapshots[0]?.label.length ?? 999) <= 200);
 
-      // 5. Diff truncation notice when > 20 files changed
+      // 5. Diff truncation notice when > 20 files changed AND secret redaction in diff previews
+      await writeFile(
+        path.join(sb.workspace, "a.txt"),
+        `const header = "Bearer supersecretmcpdiff999999";\nconst k = "${fakeOpenAiKey}";\n`,
+      );
       for (let i = 1; i <= 25; i++) {
         await writeFile(path.join(sb.workspace, `extra-${String(i).padStart(2, "0")}.txt`), `f${i}\n`);
       }
@@ -372,6 +376,9 @@ describe("MCP Server Security, Framing & Pagination Hardening", () => {
         sb.workspace,
       );
       assert.equal(diffRes.isError, undefined);
+      assert.equal(diffRes.text.includes("supersecretmcpdiff999999"), false);
+      assert.equal(diffRes.text.includes(fakeOpenAiKey), false);
+      assert.match(diffRes.text, /\[REDACTED\]/);
       assert.match(diffRes.text, /\.\.\. y \d+ archivo\(s\) más/);
       assert.ok(Buffer.byteLength(diffRes.text, "utf8") <= 64 * 1024);
     } finally {

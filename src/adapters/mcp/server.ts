@@ -378,7 +378,7 @@ function formatDiffBounded(
   const displayed = files.slice(0, MAX_DIFF_FILES);
   for (const f of displayed) {
     const safePath = sanitizeTerminalText(f.path);
-    const safePreview = f.preview ? sanitizeTerminalText(f.preview) : "";
+    const safePreview = f.preview ? redactSensitiveText(sanitizeTerminalText(f.preview)) : "";
     const entryLines = [`[${f.status.toUpperCase()}] ${safePath}`];
     if (safePreview) entryLines.push(safePreview);
     entryLines.push("");

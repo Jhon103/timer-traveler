@@ -34,6 +34,32 @@ export const DEFAULT_IGNORE_NAMES = new Set<string>([
 /** VCS/internal directories that are always skipped regardless of ignore rules */
 const HARD_IGNORE_NAMES = new Set<string>([".git", ".hg", ".svn", ".timer-travel"]);
 
+const SAFE_ENV_TEMPLATES = new Set<string>([
+  ".env.example",
+  ".env.sample",
+  ".env.template",
+  ".env.dist",
+]);
+
+const SENSITIVE_EXACT_NAMES = new Set<string>([
+  ".env",
+  ".npmrc",
+  ".netrc",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+]);
+
+const SENSITIVE_EXTENSIONS = [".pem", ".key", ".p12", ".pfx"] as const;
+
+export function isDefaultSensitiveFile(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  if (SENSITIVE_EXACT_NAMES.has(lower)) return true;
+  if (lower.startsWith(".env.") && !SAFE_ENV_TEMPLATES.has(lower)) return true;
+  return SENSITIVE_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
 const MAX_SCAN_DEPTH = 128;
 const MAX_GITIGNORE_BYTES = 1024 * 1024;
 const MAX_IGNORE_LINE_LENGTH = 512;
@@ -613,7 +639,10 @@ export async function scanWorkspace(
       const relPosix = relDirPosix ? `${relDirPosix}/${name}` : name;
       const absPath = path.join(absDir, name);
 
-      if (DEFAULT_IGNORE_NAMES.has(name) && !isExplicitlyUnignored(relPosix, isDir, customRules)) {
+      if (
+        (DEFAULT_IGNORE_NAMES.has(name) || (!isDir && isDefaultSensitiveFile(name))) &&
+        !isExplicitlyUnignored(relPosix, isDir, customRules)
+      ) {
         continue;
       }
 
