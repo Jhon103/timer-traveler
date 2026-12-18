@@ -1,11 +1,8 @@
 import { Plugin } from "@opencode/plugin";
 import {
-  MAX_FILE_SIZE_MB,
   MAX_IGNORE_PATTERNS,
   MAX_IGNORE_PATTERN_LENGTH,
   MAX_SNAPSHOTS,
-  MIN_FILE_SIZE_MB,
-  MIN_SNAPSHOTS,
   SnapshotEngine,
   SnapshotEngineError,
   extractPromptPreview,
@@ -17,6 +14,7 @@ import {
   redactSensitiveText,
   sanitizeTerminalText,
   summarizeToolTarget,
+  validateConfigPatch,
   type TimerTravelConfigPatch,
 } from "../../core/index.js";
 import { TimerTravelRpc } from "./rpc.js";
@@ -56,96 +54,6 @@ function validateSnapshotRef(raw: unknown): { ok: true; value: string } | { ok: 
     };
   }
   return { ok: true, value: trimmed };
-}
-
-function validateConfigPatch(
-  raw: unknown,
-): { ok: true; patch: TimerTravelConfigPatch } | { ok: false; error: string } {
-  if (!isPlainObject(raw)) {
-    return { ok: false, error: "La configuración debe ser un objeto JSON válido." };
-  }
-
-  let maxSnapshots: number | undefined;
-  if (raw.maxSnapshots !== undefined) {
-    if (
-      typeof raw.maxSnapshots !== "number" ||
-      !Number.isFinite(raw.maxSnapshots) ||
-      !Number.isInteger(raw.maxSnapshots) ||
-      raw.maxSnapshots < MIN_SNAPSHOTS ||
-      raw.maxSnapshots > MAX_SNAPSHOTS
-    ) {
-      return {
-        ok: false,
-        error: `maxSnapshots debe ser un entero entre ${MIN_SNAPSHOTS} y ${MAX_SNAPSHOTS}.`,
-      };
-    }
-    maxSnapshots = raw.maxSnapshots;
-  }
-
-  let maxFileSizeMB: number | undefined;
-  if (raw.maxFileSizeMB !== undefined) {
-    if (
-      typeof raw.maxFileSizeMB !== "number" ||
-      !Number.isFinite(raw.maxFileSizeMB) ||
-      raw.maxFileSizeMB < MIN_FILE_SIZE_MB ||
-      raw.maxFileSizeMB > MAX_FILE_SIZE_MB
-    ) {
-      return {
-        ok: false,
-        error: `maxFileSizeMB debe ser un número entre ${MIN_FILE_SIZE_MB} y ${MAX_FILE_SIZE_MB}.`,
-      };
-    }
-    maxFileSizeMB = raw.maxFileSizeMB;
-  }
-
-  const boolKeys = [
-    "autoCapture",
-    "captureBeforePrompt",
-    "saveBeforeRewind",
-    "respectGitignore",
-  ] as const;
-  for (const key of boolKeys) {
-    if (raw[key] !== undefined && typeof raw[key] !== "boolean") {
-      return { ok: false, error: `${key} debe ser un valor booleano.` };
-    }
-  }
-
-  let ignore: string[] | undefined;
-  if (raw.ignore !== undefined) {
-    if (!Array.isArray(raw.ignore)) {
-      return { ok: false, error: "ignore debe ser un arreglo de cadenas." };
-    }
-    const cleaned: string[] = [];
-    for (const item of raw.ignore) {
-      if (typeof item !== "string") {
-        return { ok: false, error: "Todos los elementos de ignore deben ser cadenas de texto." };
-      }
-      const trimmed = sanitizeTerminalText(item).trim();
-      if (!trimmed) continue;
-      if (trimmed.length > MAX_IGNORE_PATTERN_LENGTH) {
-        return {
-          ok: false,
-          error: `Cada patrón de ignore debe tener como máximo ${MAX_IGNORE_PATTERN_LENGTH} caracteres.`,
-        };
-      }
-      cleaned.push(trimmed);
-      if (cleaned.length >= MAX_IGNORE_PATTERNS) break;
-    }
-    ignore = Array.from(new Set(cleaned));
-  }
-
-  return {
-    ok: true,
-    patch: {
-      maxSnapshots,
-      autoCapture: raw.autoCapture as boolean | undefined,
-      captureBeforePrompt: raw.captureBeforePrompt as boolean | undefined,
-      saveBeforeRewind: raw.saveBeforeRewind as boolean | undefined,
-      maxFileSizeMB,
-      respectGitignore: raw.respectGitignore as boolean | undefined,
-      ignore,
-    },
-  };
 }
 
 function parsePluginOptions(raw: unknown): TimerTravelConfigPatch {

@@ -96,14 +96,25 @@ You can also use `timer-travel` directly from any terminal without depending on 
 timer-travel
 
 # Quick subcommands
-timer-travel list
+timer-travel list [--limit N] [--offset N]
+timer-travel status [--limit N] [--offset N]
 timer-travel save "before refactor"
 timer-travel diff #2
 timer-travel rewind #2
 timer-travel undo
+timer-travel delete #2
 timer-travel config --max 30
 timer-travel watch --interval 5000
+timer-travel clear --yes
 ```
+
+### Environment Variables
+
+| Variable | Description |
+| --- | --- |
+| `TIMER_TRAVEL_HOME` | Override the snapshot storage root directory (defaults to `$XDG_DATA_HOME/timer-travel` or `~/.timer-travel`) |
+| `TIMER_TRAVEL_CWD` | Default workspace directory for the MCP server and hook runner |
+| `TIMER_TRAVEL_ALLOWED_ROOTS` | Path-delimited (`:` on POSIX, `;` on Windows) list of additional workspace roots allowed by the MCP server |
 
 ## Configuration
 
@@ -132,7 +143,8 @@ timer-travel/
     │   ├── config.ts                  # Persistent config and retention presets
     │   ├── diff.ts                    # Tree comparator and hunk-based LCS diff
     │   ├── engine.ts                  # SnapshotEngine (capture, safe rewind, GC)
-    │   ├── format.ts                  # Time, byte-size, and badge formatters
+    │   ├── errors.ts                  # Typed SnapshotEngineError codes
+    │   ├── format.ts                  # Time, byte-size, terminal sanitization, and badge formatters
     │   ├── lock.ts                    # Atomic cross-process file lock with stale lock recovery
     │   ├── object-store.ts            # Deduplicated SHA-256 + gzip object store
     │   ├── scanner.ts                 # Fast scanner with stat cache and .gitignore support

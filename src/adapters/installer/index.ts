@@ -1,9 +1,9 @@
-import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { atomicWriteFile } from "../../core/index.js";
 
 export type HarnessTarget = "opencode" | "claude-code" | "codex" | "gemini" | "cursor";
 
@@ -39,7 +39,6 @@ export interface DetectedHarness {
 const TOML_BEGIN = "# >>> timer-travel >>>";
 const TOML_END = "# <<< timer-travel <<<";
 const BACKUP_SUFFIX = ".timer-travel.bak";
-const RETRYABLE_RENAME_ERRORS = new Set(["EPERM", "EBUSY", "EACCES"]);
 
 const SLASH_COMMAND_MD = `---
 description: Abrir el Timeline interactivo de Timer Travel para inspeccionar snapshots, ver diffs, rebobinar o configurar maxSnapshots
@@ -160,52 +159,6 @@ function resolveNodeExecutable(): string {
   return "node";
 }
 
-async function sleep(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function renameWithRetry(src: string, dest: string, maxAttempts = 5): Promise<void> {
-  let lastErr: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      await rename(src, dest);
-      return;
-    } catch (err) {
-      lastErr = err;
-      const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (!code || !RETRYABLE_RENAME_ERRORS.has(code) || attempt === maxAttempts) {
-        throw err;
-      }
-      await sleep(25 * attempt);
-    }
-  }
-  throw lastErr;
-}
-
-async function atomicWriteRaw(filePath: string, content: string, mode = 0o600): Promise<void> {
-  const dir = path.dirname(filePath);
-  await mkdir(dir, { recursive: true });
-  const tmpPath = path.join(
-    dir,
-    `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`,
-  );
-  let fh: Awaited<ReturnType<typeof open>> | null = null;
-  try {
-    fh = await open(tmpPath, "wx", mode);
-    await fh.writeFile(content, "utf8");
-    await fh.sync();
-    await fh.close();
-    fh = null;
-    await renameWithRetry(tmpPath, filePath);
-  } catch (err) {
-    if (fh) {
-      await fh.close().catch(() => {});
-    }
-    await rm(tmpPath, { force: true }).catch(() => {});
-    throw err;
-  }
-}
-
 async function atomicWriteText(
   filePath: string,
   content: string,
@@ -215,10 +168,13 @@ async function atomicWriteText(
   if (options?.createBackup && existsSync(filePath)) {
     const existing = await readFile(filePath, "utf8");
     if (existing !== content) {
-      await atomicWriteRaw(`${filePath}${BACKUP_SUFFIX}`, existing, 0o600);
+      await atomicWriteFile(`${filePath}${BACKUP_SUFFIX}`, existing, {
+        mode: 0o600,
+        dirMode: 0o755,
+      });
     }
   }
-  await atomicWriteRaw(filePath, content, mode);
+  await atomicWriteFile(filePath, content, { mode, dirMode: 0o755 });
 }
 
 /**

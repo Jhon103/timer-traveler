@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import { lstat, mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { SnapshotEngineError } from "./errors.js";
@@ -211,30 +212,32 @@ export async function withFileLock<T>(
 
   const renewLease = async (): Promise<void> => {
     if (released) return;
-    const current = await readLockPayload(lockPath);
-    if (released || !current || current.token !== token) return;
-
-    const tmpPath = `${lockPath}.hb.${process.pid}.${randomUUID()}.tmp`;
+    // Open the existing lockfile directly (O_NOFOLLOW) and verify ownership on the open fd
+    // so a delayed heartbeat can never overwrite a lock reclaimed by another process via rename().
+    const openFlags = constants.O_RDWR | (constants.O_NOFOLLOW ?? 0);
+    let handle: Awaited<ReturnType<typeof open>> | null = null;
     try {
-      const handle = await open(tmpPath, "wx", 0o600);
-      try {
-        const payload: LockPayload = {
-          pid: process.pid,
-          token,
-          createdAt,
-          updatedAt: Date.now(),
-        };
-        await handle.writeFile(JSON.stringify(payload), "utf8");
-      } finally {
-        await handle.close();
+      handle = await open(lockPath, openFlags);
+      const raw = await handle.readFile("utf8");
+      const current = JSON.parse(raw) as Partial<LockPayload> | null;
+      if (released || !current || typeof current !== "object" || current.token !== token) {
+        return;
       }
-      if (!released) {
-        await rename(tmpPath, lockPath);
-      } else {
-        await rm(tmpPath, { force: true }).catch(() => {});
-      }
+      const payload: LockPayload = {
+        pid: process.pid,
+        token,
+        createdAt,
+        updatedAt: Date.now(),
+      };
+      const buf = Buffer.from(JSON.stringify(payload), "utf8");
+      await handle.write(buf, 0, buf.length, 0);
+      await handle.truncate(buf.length);
     } catch {
-      await rm(tmpPath, { force: true }).catch(() => {});
+      // Lock was released, replaced, or temporarily unavailable
+    } finally {
+      if (handle) {
+        await handle.close().catch(() => {});
+      }
     }
   };
 

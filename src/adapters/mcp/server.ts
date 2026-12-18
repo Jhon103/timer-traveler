@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { realpathSync, statSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -12,18 +12,34 @@ import {
   MIN_SNAPSHOTS,
   SnapshotEngine,
   SnapshotEngineError,
+  canonicalizeExistingDir,
   formatBytes,
   formatClockTime,
   formatDiffBadge,
   formatRelativeTime,
   formatTriggerBadge,
+  isFilesystemRoot,
+  isSameOrSubdir,
+  isSamePath,
   redactSensitiveText,
   sanitizeTerminalText,
-  type TimerTravelConfigPatch,
+  validateConfigPatch,
 } from "../../core/index.js";
 
 const SERVER_NAME = "timer-travel";
-const SERVER_VERSION = "0.4.0";
+function resolveServerVersion(): string {
+  try {
+    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "package.json");
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: unknown };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // Fall back when running outside standard package layout
+  }
+  return "0.4.0";
+}
+const SERVER_VERSION = resolveServerVersion();
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 
 export const MAX_MCP_HEADER_BYTES = 16 * 1024;
@@ -245,37 +261,6 @@ const MCP_PROMPTS = [
     arguments: [],
   },
 ] as const;
-
-function canonicalizeExistingDir(rawPath: string): string | null {
-  if (!rawPath || rawPath.includes("\0")) return null;
-  try {
-    const resolved = path.resolve(rawPath);
-    const info = statSync(resolved);
-    if (!info.isDirectory()) return null;
-    return typeof realpathSync.native === "function"
-      ? realpathSync.native(resolved)
-      : realpathSync(resolved);
-  } catch {
-    return null;
-  }
-}
-
-function isFilesystemRoot(canonicalPath: string): boolean {
-  return path.parse(canonicalPath).root === canonicalPath;
-}
-
-function normalizeForCompare(p: string): string {
-  return process.platform === "win32" ? p.toLowerCase() : p;
-}
-
-function isSamePath(a: string, b: string): boolean {
-  return normalizeForCompare(a) === normalizeForCompare(b);
-}
-
-function isSameOrSubdir(parent: string, child: string): boolean {
-  const rel = path.relative(normalizeForCompare(parent), normalizeForCompare(child));
-  return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
-}
 
 function getExplicitAllowedRoots(): string[] {
   const raw = process.env.TIMER_TRAVEL_ALLOWED_ROOTS;
@@ -565,32 +550,11 @@ export async function executeMcpTool(
       }
 
       case "timer_travel_config": {
-        const sanitizedIgnore = Array.isArray(args.ignore)
-          ? args.ignore
-              .filter((v): v is string => typeof v === "string")
-              .map((v) => v.trim().slice(0, MAX_IGNORE_PATTERN_LENGTH))
-              .filter(Boolean)
-              .slice(0, MAX_IGNORE_PATTERNS)
-          : undefined;
-
-        const patch: TimerTravelConfigPatch = {
-          maxSnapshots:
-            typeof args.maxSnapshots === "number" && Number.isFinite(args.maxSnapshots)
-              ? args.maxSnapshots
-              : undefined,
-          autoCapture: typeof args.autoCapture === "boolean" ? args.autoCapture : undefined,
-          captureBeforePrompt:
-            typeof args.captureBeforePrompt === "boolean" ? args.captureBeforePrompt : undefined,
-          saveBeforeRewind:
-            typeof args.saveBeforeRewind === "boolean" ? args.saveBeforeRewind : undefined,
-          maxFileSizeMB:
-            typeof args.maxFileSizeMB === "number" && Number.isFinite(args.maxFileSizeMB)
-              ? args.maxFileSizeMB
-              : undefined,
-          respectGitignore:
-            typeof args.respectGitignore === "boolean" ? args.respectGitignore : undefined,
-          ignore: sanitizedIgnore,
-        };
+        const validated = validateConfigPatch(args);
+        if (!validated.ok) {
+          return { text: `Error: ${validated.error}`, isError: true };
+        }
+        const patch = validated.patch;
 
         const hasChanges = Object.values(patch).some((v) => v !== undefined);
         if (hasChanges) {

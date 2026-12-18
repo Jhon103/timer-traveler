@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { SnapshotEngineError } from "./errors.js";
+import { sanitizeTerminalText } from "./format.js";
 import type { TimerTravelConfig, TimerTravelConfigPatch } from "./types.js";
 
 export const MIN_SNAPSHOTS = 2;
@@ -88,6 +89,37 @@ export function canonicalizeWorkspaceDir(workspaceDir: string): string {
   return resolved;
 }
 
+export function canonicalizeExistingDir(rawPath: string): string | null {
+  if (!rawPath || rawPath.includes("\0")) return null;
+  try {
+    const resolved = path.resolve(rawPath);
+    const info = statSync(resolved);
+    if (!info.isDirectory()) return null;
+    return typeof realpathSync.native === "function"
+      ? realpathSync.native(resolved)
+      : realpathSync(resolved);
+  } catch {
+    return null;
+  }
+}
+
+export function isFilesystemRoot(canonicalPath: string): boolean {
+  return path.parse(canonicalPath).root === canonicalPath;
+}
+
+function normalizePathForCompare(p: string): string {
+  return process.platform === "win32" ? p.toLowerCase() : p;
+}
+
+export function isSamePath(a: string, b: string): boolean {
+  return normalizePathForCompare(a) === normalizePathForCompare(b);
+}
+
+export function isSameOrSubdir(parent: string, child: string): boolean {
+  const rel = path.relative(normalizePathForCompare(parent), normalizePathForCompare(child));
+  return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
+}
+
 export function resolveProjectStorageDir(
   workspaceDir: string,
   customStorageRoot?: string,
@@ -102,6 +134,99 @@ export function resolveProjectStorageDir(
     .slice(0, 32);
   const folder = baseName ? `${baseName}-${hash}` : hash;
   return path.join(resolveStorageRoot(customStorageRoot), "projects", folder);
+}
+
+export type ConfigPatchValidationResult =
+  | { readonly ok: true; readonly patch: TimerTravelConfigPatch }
+  | { readonly ok: false; readonly error: string };
+
+export function validateConfigPatch(raw: unknown): ConfigPatchValidationResult {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "La configuración debe ser un objeto JSON válido." };
+  }
+  const record = raw as Record<string, unknown>;
+
+  let maxSnapshots: number | undefined;
+  if (record.maxSnapshots !== undefined) {
+    if (
+      typeof record.maxSnapshots !== "number" ||
+      !Number.isFinite(record.maxSnapshots) ||
+      !Number.isInteger(record.maxSnapshots) ||
+      record.maxSnapshots < MIN_SNAPSHOTS ||
+      record.maxSnapshots > MAX_SNAPSHOTS
+    ) {
+      return {
+        ok: false,
+        error: `maxSnapshots debe ser un entero entre ${MIN_SNAPSHOTS} y ${MAX_SNAPSHOTS}.`,
+      };
+    }
+    maxSnapshots = record.maxSnapshots;
+  }
+
+  let maxFileSizeMB: number | undefined;
+  if (record.maxFileSizeMB !== undefined) {
+    if (
+      typeof record.maxFileSizeMB !== "number" ||
+      !Number.isFinite(record.maxFileSizeMB) ||
+      record.maxFileSizeMB < MIN_FILE_SIZE_MB ||
+      record.maxFileSizeMB > MAX_FILE_SIZE_MB
+    ) {
+      return {
+        ok: false,
+        error: `maxFileSizeMB debe ser un número entre ${MIN_FILE_SIZE_MB} y ${MAX_FILE_SIZE_MB}.`,
+      };
+    }
+    maxFileSizeMB = record.maxFileSizeMB;
+  }
+
+  const boolKeys = [
+    "autoCapture",
+    "captureBeforePrompt",
+    "saveBeforeRewind",
+    "respectGitignore",
+  ] as const;
+  for (const key of boolKeys) {
+    if (record[key] !== undefined && typeof record[key] !== "boolean") {
+      return { ok: false, error: `${key} debe ser un valor booleano.` };
+    }
+  }
+
+  let ignore: string[] | undefined;
+  if (record.ignore !== undefined) {
+    if (!Array.isArray(record.ignore)) {
+      return { ok: false, error: "ignore debe ser un arreglo de cadenas." };
+    }
+    const cleaned: string[] = [];
+    for (const item of record.ignore) {
+      if (typeof item !== "string") {
+        return { ok: false, error: "Todos los elementos de ignore deben ser cadenas de texto." };
+      }
+      const trimmed = sanitizeTerminalText(item).trim();
+      if (!trimmed) continue;
+      if (trimmed.length > MAX_IGNORE_PATTERN_LENGTH) {
+        return {
+          ok: false,
+          error: `Cada patrón de ignore debe tener como máximo ${MAX_IGNORE_PATTERN_LENGTH} caracteres.`,
+        };
+      }
+      cleaned.push(trimmed);
+      if (cleaned.length >= MAX_IGNORE_PATTERNS) break;
+    }
+    ignore = Array.from(new Set(cleaned));
+  }
+
+  return {
+    ok: true,
+    patch: {
+      maxSnapshots,
+      autoCapture: record.autoCapture as boolean | undefined,
+      captureBeforePrompt: record.captureBeforePrompt as boolean | undefined,
+      saveBeforeRewind: record.saveBeforeRewind as boolean | undefined,
+      maxFileSizeMB,
+      respectGitignore: record.respectGitignore as boolean | undefined,
+      ignore,
+    },
+  };
 }
 
 export function sanitizeConfig(
@@ -192,10 +317,11 @@ async function renameWithWindowsRetry(src: string, dest: string): Promise<void> 
 export async function atomicWriteFile(
   filePath: string,
   data: string | Buffer,
-  options?: { readonly mode?: number },
+  options?: { readonly mode?: number; readonly dirMode?: number },
 ): Promise<void> {
   const mode = options?.mode ?? 0o600;
-  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const dirMode = options?.dirMode ?? 0o700;
+  await mkdir(path.dirname(filePath), { recursive: true, mode: dirMode });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(6).toString("hex")}.tmp`;
   try {
     const handle = await open(tmpPath, "wx", mode);
